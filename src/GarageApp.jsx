@@ -22,7 +22,7 @@ import {
 import ReportsDashboard from "./ReportsDashboard.jsx";
 // Admin Dashboard shares the Reports rules (Dubai days, revenue dated by invoice finalization, one job cohort).
 import { deriveJob as deriveReportJob, dubaiRangeStart, dubaiMonthStart, dubaiMonthKey, dubaiMonthLabel, dubaiDateKey, qcDoneCredit } from "./reportsData.js";
-import { BuildStamp, useKioskMode, useScreenWakeLock } from "./UpdateManager.jsx";
+import { BuildStamp, useKioskMode, useScreenWakeLock, setStaffBusy } from "./UpdateManager.jsx";
 import {
   buildSheet, SHAPE_LABEL, SHAPE_ZONES, TINT_KEYS, PARTIAL_OK, PRESETS, PRESET_ORDER, ZNAME, zoneName, groupOf,
   allZones, presetZones, makeScope, rescope, scopeKeys, scopeLabel, breakdown as ppfBreakdown, nextZoneState, zonesFor,
@@ -45,7 +45,7 @@ import { loadIntakeDraft, saveIntakeDraft, clearIntakeDraft, describeDraft, useD
 // once loaded, this object is reassigned in place, so every existing
 // `ROLE_DEFS[key]` reference elsewhere in the file keeps working unchanged.
 let ROLE_DEFS = {
-  admin:      { label: "God's Eye (Admin)", color: "#3C5A78", simplified: false },
+  admin:      { label: "Admin", color: "#3C5A78", simplified: false },
   intake:     { label: "Intake",            color: "#C98F00", simplified: false },
   detailing:  { label: "Detailing",         color: "#3F7A54", simplified: true },
   ppf:        { label: "PPF & Films",       color: "#7A4F9E", simplified: true },
@@ -131,14 +131,16 @@ function isSuperAdmin(session) {
   return !!session && session.id === "suhail";
 }
 
-// The 4 front-line names tracked on the "Who's Out Today" attendance
-// widget, per Suhail's request. Dashboard/screen access no longer reads
-// from this list (see dashboardMode / hasFullDashboard below) — this is
-// now purely the attendance-tracker roster.
-// These are the team_members ids (and the lowercased names they're stored
-// under in staff_out_today). Reagen's live name is "Reagen" — it was
-// misspelt "regan" here, so Reagen never matched and never saw the widget.
-const CORE_FOUR = ["ahmed", "laani", "reagen", "noel"];
+// Access removal + managers. A removed person (permissions.disabled) can't
+// log in anywhere but still resolves to their name on old jobs; only
+// pick-lists filter them out. A manager (permissions.manager) gets the
+// floor-lead / office powers that used to be hard-coded to named people.
+// Works on a team member OR a session (the session carries permissions).
+function isDisabled(m) { return m?.permissions?.disabled === true; }
+function isManager(s) { return s?.permissions?.manager === true; }
+function canRemoveAccess(session) { return !!session && (session.role === "admin" || isManager(session)); }
+// Pick-list helper: everyone who may still be chosen / shown as active.
+function activeTeam(team) { return (team || []).filter((m) => !isDisabled(m)); }
 
 // Which screens a team member sees: the full admin-style dashboard/case
 // file, or the stripped-down workshop-floor view. Used to be a hardcoded
@@ -183,9 +185,14 @@ function isSimplifiedRole(session) {
 // team: assignable, credited on Marked done, and tappable on the dispatch
 // tablet. Stored as team_members.permissions.nameOnly.
 // These people always log in with a PIN: never switchable to "Name only".
-const ALWAYS_PIN_IDS = ["noel", "reagen", "ahmed", "laani", "suhail", "owner"];
 function isNameOnly(member) {
   return !!member && !!member.permissions && member.permissions.nameOnly === true;
+}
+// Who always logs in with a PIN (never "Name only" / one-tap on the Dispatch TV).
+function needsPin(m) {
+  if (!m) return false;
+  return m.role === "admin" || m.role === "accountant" || m.role === "intake" || isManager(m)
+    || m.dashboardMode === "smartech" || m.dashboardMode === "subcontractor" || m.dashboardMode === "ppfroom";
 }
 function isSmartechPortal(member) {
   return !!member && (member.dashboardMode === "smartech" || member.dashboardMode === "subcontractor");
@@ -201,28 +208,25 @@ function isPPFRoomKiosk(member) {
   return !!member && member.dashboardMode === "ppfroom";
 }
 
-// Who can review/approve Smartech's submitted purchases: every admin,
-// plus Ahmed and Laani by name (a deliberate exception outside the role
-// system, same pattern as isSuperAdmin below — they're not role "admin",
-// but the shop wants them here specifically).
+// Who can review/approve Smartech's submitted purchases: every admin, the
+// office (intake) and managers.
 function canApproveSmartech(session) {
-  return !!session && (session.role === "admin" || session.id === "ahmed" || session.id === "laani");
+  return !!session && (session.role === "admin" || session.role === "intake" || isManager(session));
 }
 
-// Who's on the Smartech <-> office chat: admins, Ahmed and Laani by name
-// (same named exception as canApproveSmartech), plus Smartech. On the office
+// Who's on the Smartech <-> office chat: admins, office (intake), managers
+// (same audience as canApproveSmartech), plus Smartech. On the office
 // side the thread has no screen of its own: it's merged into the admin
 // Live Updates feed with an inline reply box (LiveUpdatesBoard), so no
 // extra bubble/nav entry to tap. SmartechPortal keeps its own Chat screen.
 function canUseSmartechChat(session) {
-  return !!session && (session.role === "admin" || session.id === "ahmed" || session.id === "laani" || isSmartechPortal(session));
+  return !!session && (session.role === "admin" || session.role === "intake" || isManager(session) || isSmartechPortal(session));
 }
 
 // Who can hide/show a car on the Dispatch Board entirely (e.g. it's
-// actually sitting at Smartech, not on-site) — a named list by request,
-// not a toggleable permission flag.
+// actually sitting at Smartech, not on-site): admins, office, managers.
 function canManageDispatchVisibility(session) {
-  return !!session && ["ahmed", "laani", "suhail", "owner"].includes(session.id);
+  return !!session && (session.role === "admin" || session.role === "intake" || isManager(session));
 }
 
 const BASE_LOCATIONS = ["Mr.CAP. (Main)", "Beneloom (Upholstery)", "Smartech (Body & Paint)"];
@@ -317,7 +321,7 @@ let SERVICES = [
       { name: "SmellStop", retail: null, b2b: null },
       { name: "Glass Repair / Replacement", retail: 300, b2b: 200 },
     ] },
-  { key: "ppf",        label: "PPF & Films",      role: "ppf", reviewerRole: "intake", reviewerNote: "Reviewed by Ahmed",
+  { key: "ppf",        label: "PPF & Films",      role: "ppf", reviewerRole: "intake", reviewerNote: "Reviewed by the office",
     treatments: [
       { name: "AntiGravel PPF - SUV (10yr)", retail: 18000, b2b: 14000 },
       { name: "AntiGravel PPF - Saloon (10yr)", retail: 14000, b2b: 12000 },
@@ -448,6 +452,15 @@ const STAGE_LEGACY_LABELS = { intake: "Intake", parts_removal: "Parts Removal", 
 function stageLabelMatches(stage, label) {
   return !!stage && (label === stage.label || label === STAGE_LEGACY_LABELS[stage.key]);
 }
+// History line headline. A stage-move entry is stored with the label of the
+// stage it LEFT (and no note), which read as a duplicate "Checked in" under the
+// real check-in line. Show where the car went instead. Display only.
+function historyHeadline(h) {
+  if (!h || h.note) return h ? h.label : "";
+  const i = STAGES.findIndex((s) => s.key === h.stage && stageLabelMatches(s, h.label));
+  if (i < 0 || !STAGES[i + 1]) return h.label;
+  return `Moved to ${STAGES[i + 1].label}`;
+}
 // What a customer may see for a stage. Never the shop-floor wording.
 const CUSTOMER_STAGE_LABELS = { intake: "Checked in", parts_removal: "In the queue for work", service: "Work in progress", qc: "Quality check", ready: "Ready for Collection", collected: "Collected" };
 function customerStageLabel(stage) {
@@ -478,8 +491,7 @@ const WAIT_RED_HOURS = 4;
 // { stage: "floor_note", label: "Floor note", note, by, role, at }. Internal
 // only: history is never rendered on anything a customer sees.
 const FLOOR_NOTE_MAX = 140;
-const FLOOR_LEADS = ["noel", "reagen", "ahmed"];
-function isFloorLead(session) { return !!session && (FLOOR_LEADS.includes(session.id) || session.role === "admin"); }
+function isFloorLead(session) { return !!session && (isManager(session) || session.role === "admin"); }
 const FLOOR_NOTE_CHIPS = ["Start this one first", "Customer collects today", "Fresh paint, be careful", "Ask me before starting", "Extra care inside"];
 // The note currently showing for a job: the latest floor_note entry that is
 // newer than the latest move into Ready; an empty note clears it.
@@ -569,14 +581,12 @@ const CUSTOMER_STATUS_PRESETS = [
 // language, not the customer-facing wording above. Tapping one posts
 // immediately, same instant feel as the customer status buttons.
 const DISPATCH_UPDATE_PRESETS = [
-  "Started work",
   "Halfway done",
   "Almost finished",
   "Waiting on parts",
   "Waiting on customer approval",
   "Running behind schedule",
   "Paused — need help",
-  "Quality check in progress",
 ];
 
 // COLORS, the font stacks and the radius / type / spacing tokens live in
@@ -680,7 +690,11 @@ async function verifyPin(memberId, pin, extra = {}) {
       headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}`, "Content-Type": "application/json" },
       body: JSON.stringify({ memberId, pin, ...extra }),
     });
-    if (!res.ok) return { ok: false };
+    if (!res.ok) {
+      // A removed person may come back as an error status with disabled:true in the body.
+      const body = await res.json().catch(() => null);
+      return body && body.disabled === true ? { ok: false, disabled: true } : { ok: false };
+    }
     return await res.json();
   } catch {
     return { ok: false };
@@ -1295,34 +1309,6 @@ async function loadAppSettings() {
   if (customLocationsRow?.value) {
     try { CUSTOM_LOCATIONS = JSON.parse(customLocationsRow.value); } catch { /* leave empty */ }
   }
-  const outTodayRow = data.find((r) => r.key === "staff_out_today");
-  if (outTodayRow?.value) {
-    try {
-      const parsed = JSON.parse(outTodayRow.value);
-      // Auto-resets daily — a stored value from a previous day is treated
-      // as empty rather than needing someone to remember to clear it.
-      STAFF_OUT_TODAY = parsed.date === localDateKey() ? (parsed.names || []) : [];
-    } catch { STAFF_OUT_TODAY = []; }
-  }
-}
-
-// Who covers for whom, from the scope-of-work doc — Ahmed/Lani are each
-// other's backup on intake & updates, Noel/Reagen are each other's backup
-// on detailing/QC. Lowercased, matching the CORE_FOUR keys.
-const BACKUP_MAP = { ahmed: "laani", laani: "ahmed", noel: "reagen", reagen: "noel" };
-
-// "Who's out today" — persisted to app_settings like the other shop-wide
-// settings above, keyed by today's date so it auto-resets without anyone
-// having to remember to clear it.
-let STAFF_OUT_TODAY = [];
-async function saveStaffOutToday(names, session) {
-  const { ok } = await sbFetch("app_settings?on_conflict=key", {
-    method: "POST",
-    headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-    body: JSON.stringify([{ key: "staff_out_today", value: JSON.stringify({ date: localDateKey(), names }), updated_by: session?.id || null, updated_at: new Date().toISOString() }]),
-  });
-  if (ok) STAFF_OUT_TODAY = names;
-  return ok;
 }
 
 // Adds a new external location once and persists it for every device/user
@@ -2011,7 +1997,6 @@ function checkAutoLogout(keyPrefix, hasSession, clearSessionFn, exemptDashboardM
     if (lastActiveDate && lastActiveDate !== todayKey) {
       // Trigger #2 — a new day has started since this device was last seen.
       window.localStorage.setItem(`${keyPrefix}_auto_logout_date`, todayKey);
-      window.localStorage.setItem(`${keyPrefix}_show_reminder`, "1");
       clearSessionFn();
       return;
     }
@@ -2019,34 +2004,11 @@ function checkAutoLogout(keyPrefix, hasSession, clearSessionFn, exemptDashboardM
     if (now.getHours() < AUTO_LOGOUT_HOUR) return;
     if (window.localStorage.getItem(`${keyPrefix}_auto_logout_date`) === todayKey) return; // already done tonight
     window.localStorage.setItem(`${keyPrefix}_auto_logout_date`, todayKey);
-    window.localStorage.setItem(`${keyPrefix}_show_reminder`, "1");
     clearSessionFn();
   } catch { /* ignore */ }
 }
-function shouldShowMorningReminder(keyPrefix) {
-  try { return window.localStorage.getItem(`${keyPrefix}_show_reminder`) === "1"; } catch { return false; }
-}
-function dismissMorningReminder(keyPrefix) {
-  try { window.localStorage.removeItem(`${keyPrefix}_show_reminder`); } catch { /* ignore */ }
-}
-
-// Bold, dismissible — shown once after logging back in following the
-// nightly auto-logout, prompting a physical reconcile of the board.
-function MorningReminderBanner({ onDismiss }) {
-  return (
-    <div className="mrcap-fade" style={{ background: "linear-gradient(160deg, rgba(201,162,39,0.16), rgba(201,162,39,0.05))", border: "1px solid rgba(201,162,39,0.6)", borderRadius: 16, padding: "14px 8px 14px 16px", margin: "12px 18px 0", display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, boxShadow: "0 12px 28px -18px rgba(0,0,0,0.9)" }}>
-      <div style={{ fontWeight: 700, fontSize: 14.5, color: COLORS.ink, lineHeight: 1.4 }}>
-        Please update the app — remove any cars that aren't currently here and put the new ones that aren't on the app.
-      </div>
-      <button onClick={onDismiss} className="mrcap-press" aria-label="Dismiss" style={{ background: "none", border: "none", cursor: "pointer", width: 40, height: 40, marginTop: -8, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-        <X size={18} color={COLORS.muted} />
-      </button>
-    </div>
-  );
-}
-
 // Boss-composed broadcast messages (see AnnouncementComposer) — unlike
-// the local-only MorningReminderBanner above, these are saved to Supabase
+// a device-local note, these are saved to Supabase
 // so they reach every open device, not just this one. Dismissal is still
 // tracked locally per-device though — nobody needs a server round-trip
 // just to hide a banner they've already read, and the message stays
@@ -3505,6 +3467,20 @@ async function gkCall(envelope) {
     return { ok: false, offline: true, error: "You're offline. Billing needs a connection so numbers and payments are never duplicated." };
   }
 }
+// Switch a person's login off / back on (server decides who may). Returns
+// { ok, member } or { ok:false, error } with a plain-English error.
+async function setMemberAccess(memberId, disabled) {
+  const res = await gkCall({ access: { memberId, disabled } });
+  if (res.ok && !(res.data && res.data.error)) return { ok: true, member: res.data && res.data.member };
+  let code = res.data && res.data.error;
+  if (!code && res.error) { try { code = JSON.parse(res.error).error; } catch { code = null; } }
+  const msg = res.offline ? res.error
+    : code === "protected" ? "That login is protected and can't be changed."
+    : code === "not_allowed" || res.status === 403 ? "You're not allowed to do that."
+    : res.status === 404 ? "That person wasn't found."
+    : "Couldn't change their access — check the connection and try again.";
+  return { ok: false, error: msg };
+}
 async function gkGet(path) {
   const res = await gkCall({ path, method: "GET" });
   if (res.ok) { writeCache(`gk:${path}`, res.data); return res; }
@@ -4380,7 +4356,7 @@ function DesktopShell({ session, team, view, setView, onLogout, canArchive, chil
           {navItem("customers", "Customers", Users, () => setView("customers"), hasPermission(session, team, "customers"))}
           {navItem("reports", "Reports", BarChart3, () => setView("reports"), hasPermission(session, team, "reports"))}
           {navItem("billing", "Billing", Receipt, () => setView("billing"), canUseBilling(session, team))}
-          {navItem("team", "Team", ShieldCheck, () => setView("team"), hasPermission(session, team, "team"))}
+          {navItem("team", "Team", ShieldCheck, () => setView("team"), (hasPermission(session, team, "team") || canRemoveAccess(session)))}
           {navItem("archive", "Archive", Archive, () => setView("archive"), canArchive)}
           {navItem("import", "Import Data", Upload, () => setView("import"), hasPermission(session, team, "import"))}
           {navItem("dispatch", "Dispatch Board", ListChecks, () => setView("dispatch"))}
@@ -4906,7 +4882,7 @@ function AddTreatmentPrompt({ categories, onAdded }) {
   if (!open) {
     return (
       <button onClick={() => setOpen(true)} className="mrcap-press" style={{ marginTop: 6, width: "100%", textAlign: "left", background: "none", border: "none", color: COLORS.gold, fontSize: 12, fontWeight: 600, cursor: "pointer", padding: "6px 4px" }}>
-        Didn't find the pricing module? Add one here
+        Treatment not listed? Add it to the price list
       </button>
     );
   }
@@ -5529,7 +5505,7 @@ function PlatePicker({ value, onChange, onModeChange, onVinPhotosChange, seed })
             <div>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
                 <span style={{ fontSize: 12, color: COLORS.muted }}>{emirate.name} · number</span>
-                <button onClick={() => { setCategory(null); setManualCategory(false); setIsClassic(false); }} className="mrcap-press" style={linkBtn}>{isClassic ? "Not classic — pick a category" : "Change category"}</button>
+                <button onClick={() => { setCategory(null); setManualCategory(false); setIsClassic(false); }} className="mrcap-press" style={linkBtn}>{isClassic ? "Not classic — pick a plate code" : "Change plate code"}</button>
               </div>
               <div style={{ display: "flex", alignItems: "stretch", borderRadius: 12, overflow: "hidden", border: `1px solid ${COLORS.plateEdge}`, boxShadow: "0 10px 24px -16px rgba(0,0,0,0.9)" }}>
                 <button onClick={reset} className="mrcap-press" title="Change emirate" style={{ background: COLORS.darkText, color: COLORS.ink, border: "none", padding: "0 12px", minHeight: 58, display: "flex", alignItems: "center", fontFamily: MONO_FONT, fontSize: 14, fontWeight: 700, cursor: "pointer", flexShrink: 0, letterSpacing: 0.6 }}>{emirate.code}</button>
@@ -5560,7 +5536,7 @@ function moreEntries(session, team, canArchive) {
   const e = [];
   if (hasPermission(session, team, "reports")) e.push({ key: "reports", label: "Reports", Icon: BarChart3 });
   if (canUseBilling(session, team)) e.push({ key: "billing", label: "Billing", Icon: Receipt });
-  if (hasPermission(session, team, "team")) e.push({ key: "team", label: "Team", Icon: ShieldCheck });
+  if ((hasPermission(session, team, "team") || canRemoveAccess(session))) e.push({ key: "team", label: "Team", Icon: ShieldCheck });
   if (hasPermission(session, team, "customers")) e.push({ key: "customers", label: "Customers", Icon: Users });
   e.push({ key: "dispatch", label: "Dispatch Board", Icon: ListChecks });
   if (canArchive) e.push({ key: "archive", label: "Archive", Icon: Archive });
@@ -5622,7 +5598,6 @@ export default function GarageApp() {
   const [ready, setReady] = useState(false);
   const [team, setTeam] = useState(DEFAULT_TEAM);
   const [session, setSession] = useState(null); // {id, name, role}
-  const [showMorningReminder, setShowMorningReminder] = useState(false);
   const [view, setViewRaw] = useState("list");
   // Every existing `setView("xyz")` call site elsewhere in this file keeps
   // working completely unchanged — this wraps the raw state setter once,
@@ -5747,7 +5722,13 @@ export default function GarageApp() {
       if (raw) {
         const s = raw;
         const fresh = t.find((m) => m.id === s.id);
-        if (fresh && isNameOnly(fresh) && !isPPFRoomKiosk(s)) {
+        if (fresh && isDisabled(fresh)) {
+          // Access removed since this phone last logged in: forget the saved login.
+          saveLocalSession(null);
+        } else if (!fresh && t !== DEFAULT_TEAM) {
+          // The roster loaded from the server and this person isn't on it any more.
+          saveLocalSession(null);
+        } else if (fresh && isNameOnly(fresh) && !isPPFRoomKiosk(s)) {
           // Moved to "Name only" since this phone last logged in: back to the PIN screen.
           saveLocalSession(null);
         } else if (fresh) {
@@ -5757,10 +5738,9 @@ export default function GarageApp() {
           // login until the next logout, so a mode change (e.g. someone
           // switched to Smartech Portal) silently didn't take effect
           // on a device that was already signed in.
-          const s2 = { ...s, role: fresh.role, dashboardMode: fresh.dashboardMode || "auto" };
+          const s2 = { ...s, role: fresh.role, dashboardMode: fresh.dashboardMode || "auto", permissions: fresh.permissions || {} };
           setSession(s2); setCurrentActor(s2);
           restoredSession = s2;
-          if (shouldShowMorningReminder("mrcap")) setShowMorningReminder(true);
           registerForPush(s2.id);
         }
       }
@@ -5773,8 +5753,7 @@ export default function GarageApp() {
   }, [refreshIndex]);
 
   // Auto-logout around 9pm (shop closes at 7) — checked on mount and
-  // every 5 minutes after. Whoever logs in next sees the morning
-  // reminder banner until they dismiss it.
+  // every 5 minutes after.
   useEffect(() => {
     const check = () => {
       checkAutoLogout("mrcap", !!session, () => {
@@ -5809,13 +5788,47 @@ export default function GarageApp() {
     };
   }, [ready, session, refreshIndex]);
 
+  // Keep the signed-in person's role / permissions in step with the roster, and
+  // sign them out the moment their access has been removed (or they're gone).
+  // Runs every minute and when the app comes back to the foreground.
+  const sessionRef = useRef(null);
+  sessionRef.current = session;
+  // Tell the silent-update logic when a reload would land on top of something:
+  // anything but the main board, and the Smartech portal (forms of its own).
+  useEffect(() => { setStaffBusy(!!session && (view !== "list" || isSmartechPortal(session))); }, [session, view]);
+  useEffect(() => {
+    if (!ready || !session) return undefined;
+    let alive = true;
+    const check = async () => {
+      const fresh = await refreshTeam();
+      if (!alive || !fresh) return;
+      setTeam(fresh);
+      const cur = sessionRef.current;
+      if (!cur) return;
+      const me = fresh.find((m) => m.id === cur.id);
+      if (!me || isDisabled(me)) {
+        setSession(null); saveLocalSession(null); setCurrentActor(null);
+        return;
+      }
+      const nextPerms = me.permissions || {};
+      if (me.role !== cur.role || (me.dashboardMode || "auto") !== (cur.dashboardMode || "auto") || JSON.stringify(nextPerms) !== JSON.stringify(cur.permissions || {})) {
+        const s2 = { ...cur, role: me.role, dashboardMode: me.dashboardMode || "auto", permissions: nextPerms };
+        setSession(s2); saveLocalSession(s2); setCurrentActor(s2);
+      }
+    };
+    const t = setInterval(check, 60000);
+    const onVisible = () => { if (document.visibilityState === "visible") check(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { alive = false; clearInterval(t); document.removeEventListener("visibilitychange", onVisible); };
+  }, [ready, !!session]);
+
   const onLogin = async (member, viewMode = "phone") => {
-    const s = { id: member.id, name: member.name, role: member.role, viewMode, dashboardMode: member.dashboardMode || "auto", token: member.token || null };
+    const perms = member.permissions || (team.find((m) => m.id === member.id) || {}).permissions || {};
+    const s = { id: member.id, name: member.name, role: member.role, viewMode, dashboardMode: member.dashboardMode || "auto", token: member.token || null, permissions: perms };
     setSession(s);
     saveLocalSession(s);
     setCurrentActor(s);
     logEvent("login", `${member.name} logged in`, s);
-    if (shouldShowMorningReminder("mrcap")) setShowMorningReminder(true);
     registerForPush(s.id);
     // Anything saved offline while signed out goes up now, under this pass.
     if (getOfflineQueue().length) flushOfflineQueue();
@@ -5839,6 +5852,11 @@ export default function GarageApp() {
     return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired);
   }, []);
 
+  // One short confirmation toast for the whole app (e.g. "Saved — job card sent").
+  const [flashMsg, setFlashMsg] = useState(null);
+  const flashTimer = useRef(null);
+  const flash = (msg) => { setFlashMsg(msg); clearTimeout(flashTimer.current); flashTimer.current = setTimeout(() => setFlashMsg(null), 5000); };
+  useEffect(() => () => clearTimeout(flashTimer.current), []);
   const openJob = (id, job) => { setActiveId(id); setActiveJob(job || null); setView("detail", { activeId: id }); logEvent("view", `Viewed job${job?.plate ? ` ${job.plate}` : ""} (${id.slice(0, 8)})`); };
   const [activeQuoteId, setActiveQuoteId] = useState(null);
   const openQuote = (id) => { setActiveQuoteId(id); setView("quotedetail", { activeQuoteId: id }); logEvent("view", `Viewed quote (${id.slice(0, 8)})`); };
@@ -5919,10 +5937,15 @@ export default function GarageApp() {
 
   return (
     <ActiveShell session={session} team={team} view={view} setView={setView} onLogout={onLogout} canArchive={canArchive}>
-      <ReportIssueButton session={session} view={view} onPark={isFullDashboardRole(session) ? () => setView("park") : null} hidden={phoneBar} openTick={reportTick} />
+      {/* No floating button any more: this only hosts the "Report an issue" sheet that More opens. */}
+      <ReportIssueButton session={session} view={view} onPark={null} hidden openTick={reportTick} />
       <TopBar desktop={isDesktop} session={session} team={team} onLogout={onLogout} onNew={() => setView("new")} view={view} onBack={() => window.history.back()} onTeam={() => setView("team")} onArchive={() => setView("archive")} onCustomers={() => setView("customers")} onReports={() => setView("reports")} canArchive={canArchive} onDispatch={() => setView("dispatch")} onLiveUpdates={() => setView("liveupdates")} onBilling={() => setView("billing")} />
-      {showMorningReminder && <MorningReminderBanner onDismiss={() => { setShowMorningReminder(false); dismissMorningReminder("mrcap"); }} />}
+      {flashMsg && createPortal(
+        <div role="status" aria-live="polite" data-testid="app-toast" className="mrcap-rise" style={{ position: "fixed", left: 16, right: 16, bottom: "calc(max(96px, env(safe-area-inset-bottom) + 96px))", zIndex: 999, maxWidth: 448, margin: "0 auto", background: "rgba(20,19,17,0.98)", border: `1px solid ${COLORS.gold}`, borderLeft: `4px solid ${COLORS.gold}`, borderRadius: RADIUS.md, padding: "12px 14px", fontSize: FONT_SIZE.base, color: COLORS.ink, boxShadow: "0 16px 36px -10px rgba(0,0,0,0.75)" }}>{flashMsg}</div>,
+        document.body
+      )}
       <AnnouncementBanner session={session} />
+      <ManagerEndOfDay session={session} team={team} />
       <LiveUpdateBroadcaster onOpenJob={(id) => openJob(id)} />
       {canUseSmartechChat(session) && <SmartechChatBroadcaster session={session} onOpen={() => setView("liveupdates")} />}
       {canSeeLiveUpdates(session) && view !== "liveupdates" && view !== "smartechchat" && <InternalUpdatesWidget topRight={phoneBar} team={team} session={session} index={index} onOpenJob={(id) => openJob(id)} />}
@@ -5953,7 +5976,7 @@ export default function GarageApp() {
         <BottomNav view={view} canNew={hasPermission(session, team, "newJob")} onBoard={() => { if (view !== "list") setView("list"); else window.scrollTo({ top: 0, behavior: "smooth" }); }} onNew={() => setView("new")} onSearch={() => { if (view !== "list") setView("list"); setSearchTick((t) => t + 1); }} onMore={() => { if (view !== "more") setView("more"); }} />
       )}
       {view === "new" && hasPermission(session, team, "newJob") && (
-        <NewJobForm session={session} team={team} onCreated={(job, saved) => { upsertIndex(job); setSyncState(saved ? "ok" : "failed"); if (saved) setLastSyncedAt(Date.now()); openJob(job.id, job); }} onCancel={() => window.history.back()} />
+        <NewJobForm session={session} team={team} onCreated={(job, saved, note) => { upsertIndex(job); setSyncState(saved ? "ok" : "failed"); if (saved) setLastSyncedAt(Date.now()); openJob(job.id, job); if (note) flash(note); }} onCancel={() => window.history.back()} />
       )}
       {view === "new" && !hasPermission(session, team, "newJob") && <AccessDenied onBack={() => window.history.back()} />}
       {view === "park" && isFullDashboardRole(session) && (
@@ -5963,10 +5986,10 @@ export default function GarageApp() {
       {view === "detail" && activeId && (
         <JobDetail id={activeId} initialJob={activeJob} session={session} team={team} onChanged={(job, saved) => { upsertIndex(job); setActiveJob(job); setSyncState(saved ? "ok" : "failed"); if (saved) setLastSyncedAt(Date.now()); }} onBack={() => window.history.back()} canArchive={canArchive} onDeleted={(jobId) => { removeFromIndex(jobId); window.history.back(); }} onCreateProforma={(job) => newProforma(proformaSeedFromJob(job))} />
       )}
-      {view === "team" && hasPermission(session, team, "team") && (
+      {view === "team" && (hasPermission(session, team, "team") || canRemoveAccess(session)) && (
         <TeamScreen team={team} setTeam={setTeam} session={session} onBack={() => window.history.back()} onImport={() => setView("import")} onServices={() => setView("services")} canServices={hasPermission(session, team, "services")} onActivityLog={() => setView("activitylog")} onNotify={() => setView("notify")} />
       )}
-      {view === "team" && !hasPermission(session, team, "team") && <AccessDenied onBack={() => window.history.back()} />}
+      {view === "team" && !(hasPermission(session, team, "team") || canRemoveAccess(session)) && <AccessDenied onBack={() => window.history.back()} />}
       {view === "services" && hasPermission(session, team, "services") && (
         <ServicesManagementScreen onBack={() => window.history.back()} />
       )}
@@ -6058,6 +6081,7 @@ export default function GarageApp() {
 
 /* ---------------- Login (name grid + PIN) ---------------- */
 
+const DISABLED_LOGIN_TEXT = "This login has been switched off. Ask the office.";
 function LoginScreen({ team, setTeam, onLogin }) {
   const [picked, setPicked] = useState(null);
   const [pin, setPin] = useState("");
@@ -6134,6 +6158,7 @@ function LoginScreen({ team, setTeam, onLogin }) {
         // signs them in), and only while they have no PIN yet.
         const result = await setFirstPin(picked.id, pin);
         if (!result.ok) {
+          if (result.disabled) { setError(DISABLED_LOGIN_TEXT); setTimeout(() => setPin(""), 260); return; }
           setError(result.alreadySet ? "A PIN is already set — ask an admin to reset it" : "Couldn't save your PIN — check the connection");
           setTimeout(() => setPin(""), 260);
           return;
@@ -6146,6 +6171,9 @@ function LoginScreen({ team, setTeam, onLogin }) {
         if (result.ok) {
           setFlash(true);
           setTimeout(() => onLogin({ ...result.member, token: result.token }, viewMode), 420);
+        } else if (result.disabled) {
+          setError(DISABLED_LOGIN_TEXT);
+          setTimeout(() => setPin(""), 260);
         } else if (result.locked) {
           setLocked(true);
           setError("Locked — see admin");
@@ -6252,7 +6280,7 @@ function LoginScreen({ team, setTeam, onLogin }) {
       {/* Name tiles, three across: the whole team fits in about one screen
           instead of a long list to scroll. */}
       <div style={{ position: "relative", display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 10 }}>
-        {team.filter((m) => !isNameOnly(m)).map((m, i) => {
+        {team.filter((m) => !isNameOnly(m) && !isDisabled(m)).map((m, i) => {
           const roleColor = (ROLE_DEFS[m.role] || {}).color || COLORS.gold;
           const oneLine = { maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
           return (
@@ -6352,7 +6380,7 @@ function TopBar({ session, team, onLogout, onNew, view, onBack, onTeam, onArchiv
     { key: "customers", title: "Customers", Icon: Users, onClick: onCustomers, allowed: hasPermission(session, team, "customers") },
     { key: "archive", title: "Archive", Icon: Archive, onClick: onArchive, allowed: hasPermission(session, team, "archive") },
     { key: "reports", title: "Reports", Icon: BarChart3, onClick: onReports, allowed: hasPermission(session, team, "reports") },
-    { key: "team", title: "Team", Icon: ShieldCheck, onClick: onTeam, allowed: hasPermission(session, team, "team") },
+    { key: "team", title: "Team", Icon: ShieldCheck, onClick: onTeam, allowed: (hasPermission(session, team, "team") || canRemoveAccess(session)) },
     { key: "dispatch", title: "Dispatch Board", Icon: ListChecks, onClick: onDispatch, allowed: true },
     { key: "billing", title: "Billing", Icon: Receipt, onClick: onBilling, allowed: canUseBilling(session, team) },
   ].filter((n) => n.allowed) : [];
@@ -6543,15 +6571,8 @@ function SyncBarCore({ syncState, lastSyncedAt, onRefresh }) {
       </div>
     );
   }
-  return (
-    <button onClick={doRefresh} className="mrcap-press" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", minHeight: 32, gap: 8, background: "none", border: "none", padding: "0 2px 10px", cursor: "pointer" }}>
-      <span style={{ fontSize: 11.5, color: COLORS.muted, display: "flex", alignItems: "center", gap: 7 }}>
-        <span style={{ width: 7, height: 7, borderRadius: "50%", background: refreshing || syncState === "syncing" ? COLORS.gold : lastSyncedAt ? COLORS.green : COLORS.line, boxShadow: lastSyncedAt && !(refreshing || syncState === "syncing") ? "0 0 0 3px rgba(74,122,87,0.18)" : "none" }} />
-        {refreshing || syncState === "syncing" ? "Checking server…" : lastSyncedAt ? `Synced ${fmtTime(lastSyncedAt)}` : "Not synced yet"}
-      </span>
-      <span style={{ fontSize: 11.5, color: COLORS.gold, fontWeight: 600, display: "flex", alignItems: "center", gap: 5 }}><RotateCcw size={12} /> Refresh</span>
-    </button>
-  );
+  // Idle / synced: nothing to show. The bar only appears when offline, failed or queued.
+  return null;
 }
 
 /* ---------------- Simplified board (shop-floor roles) ---------------- */
@@ -7112,7 +7133,7 @@ function readyInfo(job, now = Date.now()) {
   const since = stageEnteredAt({ ...job, stageIndex: 4 }) || job.updatedAt || job.createdAt || now;
   const ms = Math.max(0, now - since);
   const hours = Math.floor(ms / 3600000);
-  const label = ms < 3600000 ? "ready just now" : hours >= 24 ? `ready ${Math.floor(hours / 24)} d` : `ready ${hours} h`;
+  const label = ms < 3600000 ? "ready just now" : hours >= 24 ? `ready for ${Math.floor(hours / 24)} d` : `ready for ${hours} h`;
   const notify = (job.customerNotify || {}).ready_for_collection || {};
   const told = !!(notify.informedBy || notify.skipped);
   return { since, ms, label, told, toldBy: notify.informedBy || null, remind: !told && ms >= 24 * 3600000 };
@@ -7144,7 +7165,7 @@ function AssignSheet({ job, team, onToggle, onClose }) {
         {types.map((key) => {
           const svc = SERVICES.find((s) => s.key === key);
           const crew = (job.assignedTeam || {})[key] || [];
-          const staff = staffForRole(team, svc ? svc.role : null).filter((m) => !isSmartechPortal(m));
+          const staff = staffForRole(team, svc ? svc.role : null, crew).filter((m) => !isSmartechPortal(m));
           return (
             <div key={key} data-testid={`assign-cat-${key}`} style={{ marginBottom: 16 }}>
               <div style={{ ...eyebrowStyle, marginBottom: 8 }}>{svc ? svc.label : key}</div>
@@ -7217,8 +7238,8 @@ function OfficeCard({ j, lane, now, team, busy, onOpen, onAssign, onPassQc, onTe
     const qcCats = qcWaitingCats(j, now);
     const inQc = j.stageKey === "qc" || qcCats.length > 0;
     const names = namesOnJob(j, team);
-    chip = inQc ? <LaneChip tone="qc" testid="qc-chip">IN QC</LaneChip> : <LaneChip tone="work" testid="progress-chip">{total ? `${done} of ${total} done` : "In progress"}</LaneChip>;
-    sub = [names.join(", "), inQc && total ? `${done} of ${total} done` : ""].filter(Boolean).join(" · ") || null;
+    chip = inQc ? <LaneChip tone="qc" testid="qc-chip">IN QC</LaneChip> : <LaneChip tone="work" testid="progress-chip">{total > 1 ? `${done} of ${total} done` : "Working"}</LaneChip>;
+    sub = [names.join(", "), inQc && total > 1 ? `${done} of ${total} passed QC` : ""].filter(Boolean).join(" · ") || null;
     if (inQc) tone = "qc";
     if (inQc && onPassQc.canPass) {
       action = <button onClick={() => onPassQc.run(j)} data-testid="board-pass-qc" className="mrcap-press" style={laneBtnStyle(undefined, compact)}>Pass QC</button>;
@@ -7270,7 +7291,6 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
     if (searchRef.current) { searchRef.current.focus(); try { searchRef.current.scrollIntoView({ block: "center" }); } catch { /* ignore */ } }
   }, [searchTick]);
 
-  const [todayOnly, setTodayOnly] = useState(false);
   const [search, setSearch] = useState("");
   const [locationFilter, setLocationFilter] = useState(null);
   const [showOffsite, setShowOffsite] = useState(false);
@@ -7278,16 +7298,6 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
   const [dismissedSig, setDismissedSig] = useState(() => { try { return window.sessionStorage.getItem("mrcap_alerts_dismissed") || ""; } catch { return ""; } });
   const isAdmin = session.role === "admin";
   const now = useMinuteClock();
-  const [outToday, setOutToday] = useState(STAFF_OUT_TODAY);
-  const [savingOutToday, setSavingOutToday] = useState(false);
-  const toggleOutToday = async (name) => {
-    const lower = name.toLowerCase();
-    const next = outToday.includes(lower) ? outToday.filter((n) => n !== lower) : [...outToday, lower];
-    setOutToday(next);
-    setSavingOutToday(true);
-    await saveStaffOutToday(next, session);
-    setSavingOutToday(false);
-  };
 
   // Jobs with at least one service where this person is the reviewer,
   // that service is marked done by the doer, but not yet reviewed.
@@ -7301,11 +7311,8 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
   });
 
   const active = index.filter((j) => j.stageKey !== "collected");
-  const todayStart = new Date(); todayStart.setHours(0, 0, 0, 0);
-  const broughtToday = (j) => (j.createdAt || 0) >= todayStart.getTime();
   const searching = search.trim().length > 0;
   const pool = active.filter((j) => {
-    if (todayOnly && !broughtToday(j)) return false;
     if (locationFilter && j.location !== locationFilter) return false;
     if (searching) {
       const q = search.trim().toLowerCase();
@@ -7313,7 +7320,7 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
     }
     return true;
   });
-  const filtersActive = todayOnly || !!locationFilter;
+  const filtersActive = !!locationFilter;
 
   // On hold and away-from-the-shop cars stay visible, in their own strips.
   const onHoldJobs = pool.filter((j) => j.onHold);
@@ -7331,11 +7338,9 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
     .sort((a, b) => readyInfo(a, now).since - readyInfo(b, now).since);
   const lanes = [
     { key: "waiting", title: "Waiting for technician", short: "Waiting", hint: "Longest first. Assign, then the floor taps Start.", color: COLORS.dangerText, jobs: waiting },
-    { key: "progress", title: "In progress", short: "In progress", hint: "Moved by the TV", color: COLORS.blueText, jobs: progress },
+    { key: "progress", title: "In progress", short: "In progress", hint: "Techs update these on the TV", color: COLORS.blueText, jobs: progress },
     { key: "ready", title: "Ready", short: "Ready", hint: "Tell the customer, then Collected", color: COLORS.successText, jobs: ready },
   ];
-  const todayKey = localDateKey(new Date(now));
-  const inToday = active.filter((j) => j.createdAt && localDateKey(new Date(j.createdAt)) === todayKey).length;
 
   const todayStr = new Date().toISOString().slice(0, 10);
   const followupsDue = index.filter((j) => j.followupDate && j.followupDate <= todayStr);
@@ -7343,7 +7348,6 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
   const warrantiesExpiringSoon = index
     .filter((j) => j.warrantyExpiry && j.warrantyExpiry >= todayStr && j.warrantyExpiry <= in30DaysStr)
     .sort((a, b) => (a.warrantyExpiry < b.warrantyExpiry ? -1 : 1));
-  const canSeeOut = isAdmin || CORE_FOUR.includes(session.id) || CORE_FOUR.includes((session.name || "").toLowerCase());
   const alertParts = [
     followupsDue.length ? { n: followupsDue.length, text: `${followupsDue.length} follow-up${followupsDue.length === 1 ? "" : "s"}` } : null,
     reviewQueue.length ? { n: reviewQueue.length, text: `${reviewQueue.length} to review` } : null,
@@ -7353,7 +7357,7 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
   const alertSig = alertParts.map((p) => p.text).join("|");
   const showAlerts = alertTotal > 0 && dismissedSig !== alertSig;
   const dismissAlerts = () => { setDismissedSig(alertSig); setAlertsOpen(false); try { window.sessionStorage.setItem("mrcap_alerts_dismissed", alertSig); } catch {} };
-  const showStrip = showAlerts || canSeeOut;
+  const showStrip = showAlerts;
 
   const rowById = (id) => index.find((x) => x.id === id) || null;
   const failBack = (prev, msg) => { onPatch(prev.id, prev); showToast({ msg, error: true }); };
@@ -7441,18 +7445,6 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
         {desktop && onNewCar && <button onClick={onNewCar} className="mrcap-press" style={{ ...laneBtnStyle(), height: 44 }}>+ New car</button>}
       </div>
 
-      {/* Lane counts (phone). On the PC the lane headers carry them. */}
-      {!desktop && (
-        <div data-testid="lane-counts" style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8, padding: "2px 0 14px" }}>
-          {lanes.map((l) => (
-            <button key={l.key} onClick={() => { const el = document.getElementById(`lane-${l.key}`); if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "start" }); }} className="mrcap-press" aria-label={`${l.short}: ${l.jobs.length}`} style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2, padding: "10px 12px", borderRadius: 10, textAlign: "left", cursor: "pointer", fontFamily: BODY_FONT, color: COLORS.ink, background: l.key === "waiting" && l.jobs.length ? "rgba(229,138,118,.10)" : COLORS.panel, border: `1px solid ${l.key === "waiting" && l.jobs.length ? "rgba(229,138,118,.35)" : COLORS.line}` }}>
-              <span data-testid={`lane-count-${l.key}`} style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 28, lineHeight: 1, color: l.color }}>{l.jobs.length}</span>
-              <span style={{ fontSize: 12 }}>{l.short}</span>
-            </button>
-          ))}
-        </div>
-      )}
-
       {/* Search first, always visible. Typing looks through every open car. */}
       <div style={{ position: "relative", marginBottom: 10, maxWidth: desktop ? 420 : "none" }}>
         <Search size={18} color={COLORS.muted} style={{ position: "absolute", left: 14, top: 15, pointerEvents: "none" }} />
@@ -7463,9 +7455,7 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
       </div>
 
       <div role="group" aria-label="Filters" style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-        <button onClick={() => setTodayOnly((v) => !v)} className="mrcap-press" aria-pressed={todayOnly} data-testid="filter-today" style={filterChipStyle(todayOnly)}>
-          Brought in today <span style={{ fontFamily: MONO_FONT, fontSize: FONT_SIZE.meta, opacity: todayOnly ? 0.8 : 0.65 }}>{active.filter(broughtToday).length}</span>
-        </button>
+
         {getLocations().length > 1 && (
           <label className="mrcap-press" style={{ ...filterChipStyle(!!locationFilter), position: "relative", paddingRight: 10 }}>
             <Building2 size={14} />
@@ -7475,7 +7465,7 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
             </select>
           </label>
         )}
-        {filtersActive && <button onClick={() => { setTodayOnly(false); setLocationFilter(null); }} className="mrcap-press" style={{ ...filterChipStyle(false), borderColor: COLORS.gold, color: COLORS.gold }}><X size={14} /> Clear</button>}
+        {filtersActive && <button onClick={() => { setLocationFilter(null); }} className="mrcap-press" style={{ ...filterChipStyle(false), borderColor: COLORS.gold, color: COLORS.gold }}><X size={14} /> Clear</button>}
       </div>
 
       {showStrip && (
@@ -7484,9 +7474,7 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
             <button onClick={() => setAlertsOpen((o) => !o)} aria-expanded={alertsOpen} className="mrcap-press" style={{ flex: 1, minWidth: 0, minHeight: 48, display: "flex", alignItems: "center", gap: 10, padding: "0 6px 0 14px", background: "none", border: "none", color: COLORS.ink, cursor: "pointer", textAlign: "left", fontSize: FONT_SIZE.body }}>
               <AlertCircle size={18} color={showAlerts ? COLORS.gold : COLORS.muted} style={{ flexShrink: 0 }} />
               <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {showAlerts
-                  ? <><b style={{ color: COLORS.gold }}>{alertTotal} need{alertTotal === 1 ? "s" : ""} attention</b> <span style={{ color: COLORS.muted }}>· {alertParts.map((p) => p.text).join(" · ")}</span></>
-                  : <span style={{ color: COLORS.muted }}>Who's out today{outToday.length ? ` · ${outToday.length} out` : ""}</span>}
+                <b style={{ color: COLORS.gold }}>{alertTotal} need{alertTotal === 1 ? "s" : ""} attention</b> <span style={{ color: COLORS.muted }}>· {alertParts.map((p) => p.text).join(" · ")}</span>
               </span>
               <ChevronDown size={18} color={COLORS.muted} style={{ flexShrink: 0, marginLeft: "auto", transform: alertsOpen ? "rotate(180deg)" : "none", transition: "transform 0.2s ease" }} />
             </button>
@@ -7538,45 +7526,6 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
                   </div>
                 </div>
               )}
-              {canSeeOut && (
-                <div style={{ marginTop: 14 }}>
-                  <div style={{ ...eyebrowStyle, marginBottom: 8 }}>Who's Out Today</div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: outToday.length ? 8 : 0 }}>
-                    {CORE_FOUR.map((name) => {
-                      const isOut = outToday.includes(name);
-                      const label = name.charAt(0).toUpperCase() + name.slice(1);
-                      return (
-                        <button
-                          key={name}
-                          onClick={() => toggleOutToday(name)}
-                          disabled={savingOutToday}
-                          className="mrcap-press"
-                          aria-pressed={isOut}
-                          style={{
-                            minHeight: TAP, padding: "0 16px", borderRadius: 999, fontSize: FONT_SIZE.body, fontWeight: 600, cursor: "pointer",
-                            border: isOut ? "1px solid rgba(214,106,86,0.55)" : `1px solid ${COLORS.line}`,
-                            background: isOut ? "rgba(168,64,47,0.16)" : COLORS.panel2,
-                            color: isOut ? COLORS.dangerText : COLORS.ink, opacity: savingOutToday ? 0.6 : 1,
-                          }}
-                        >
-                          {label}{isOut ? " — Out" : ""}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {outToday.map((name) => {
-                    const backup = BACKUP_MAP[name];
-                    if (!backup) return null;
-                    const nameLabel = name.charAt(0).toUpperCase() + name.slice(1);
-                    const backupLabel = backup.charAt(0).toUpperCase() + backup.slice(1);
-                    return (
-                      <div key={name} style={{ fontSize: FONT_SIZE.body, color: COLORS.gold, marginTop: 4 }}>
-                        {nameLabel} is out — {backupLabel} is covering.
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
             </div>
           )}
         </div>
@@ -7601,7 +7550,7 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
               <h2 style={{ margin: 0, fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: desktop ? 21 : 19, textTransform: "uppercase", letterSpacing: 0.6, color: COLORS.ink }}>{l.title}</h2>
               {desktop
                 ? <span data-testid={`lane-count-${l.key}`} style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 24, color: l.color }}>{l.jobs.length}</span>
-                : <span style={{ fontFamily: MONO_FONT, fontSize: 11, color: COLORS.muted, textTransform: "uppercase" }}>{l.key === "waiting" ? "Longest first" : l.key === "progress" ? "Moved by the TV" : "Tell the customer"}</span>}
+                : <span style={{ fontFamily: MONO_FONT, fontSize: 11, color: COLORS.muted, textTransform: "uppercase" }}>{l.key === "waiting" ? "Longest first" : l.key === "progress" ? "Techs update on the TV" : "Tell the customer"} · <b data-testid={`lane-count-${l.key}`} style={{ color: l.color, fontSize: 13 }}>{l.jobs.length}</b></span>}
             </div>
             {desktop && <span style={{ fontSize: 12, color: COLORS.muted, padding: "0 2px 4px" }}>{l.hint}</span>}
             {l.jobs.length === 0 && <div style={{ fontSize: FONT_SIZE.body, color: COLORS.muted, padding: "6px 2px" }}>{l.key === "waiting" ? "No car is waiting." : l.key === "progress" ? "Nothing in progress." : "Nothing ready."}</div>}
@@ -7644,8 +7593,6 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
           </div>
         </div>
       )}
-
-      {inToday > 0 && <div style={{ fontSize: FONT_SIZE.meta, color: COLORS.successText, marginTop: 14, textAlign: "center" }}>{inToday} brought in today</div>}
 
       {assignJob && <AssignSheet job={assignJob} team={team} onToggle={toggleAssign} onClose={() => setAssignId(null)} />}
       {collectJob && <ConfirmSheet title="Collected?" body={`Mark ${collectJob.plate} (${collectJob.makeModel || "vehicle"}) as collected. It leaves the board and goes to Archive.`} confirmLabel="Yes, collected" onConfirm={() => collect(collectJob)} onCancel={() => setCollectJob(null)} />}
@@ -7938,6 +7885,8 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
   const [damageDiagramImage, setDamageDiagramImage] = useState(null); // flattened JPEG export, kept in sync by PanelDamageMarker
   const toggleDamagePanel = (panel) => setDamagePanels((p) => (p.includes(panel) ? p.filter((x) => x !== panel) : [...p, panel]));
   const [termsAccepted, setTermsAccepted] = useState(false);
+  const termsRef = useRef(null);
+  const servicesRef = useRef(null);
   const [confirmNoSignature, setConfirmNoSignature] = useState(false); // warning shown once, if they try to submit without signing
   const fileRef = useRef(null);
 
@@ -8161,7 +8110,9 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
   const discardDraft = () => { clearIntakeDraft(DRAFT_KEY); setPendingDraft(null); };
 
   const submit = async () => {
-    if (!plate.trim() || !customerName.trim() || hasUnresolvedMismatch || !termsAccepted) return;
+    if (!plate.trim() || !customerName.trim() || hasUnresolvedMismatch) return;
+    if (!serviceTypes.length) { servicesRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }); return; }
+    if (!termsAccepted) { termsRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }); return; }
     if (!bodyType) { setSaveAttempted(true); return; }
     // Signature is encouraged, not required — but don't let it slip
     // through silently. First tap with no signature shows a one-time
@@ -8209,36 +8160,21 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
       createdAt: now, updatedAt: now, createdBy: session.name,
     };
     const result = await createJob(job, { reassignVehicle: ownerChoice === "different", customerType });
-    setSaving(false);
-    if (!result.ok || !result.job.id) { setSaveError(result.reason || true); return; }
+    if (!result.ok || !result.job.id) { setSaving(false); setSaveError(result.reason || true); return; }
     clearIntakeDraft(DRAFT_KEY); // saved — the draft has done its job
-    // Saved — go straight to sending the customer their job card copy
-    // instead of opening the job card.
-    setCreatedJob(result.job);
+    setCreatedJob(result.job); // stops the draft autosave from re-writing it
+    // Saved — no "Job card saved" screen any more: make the customer's job card link (what the
+    // saved screen used to do on its own), then land on the car's job screen, where the one-tap
+    // WhatsApp button is.
+    let finalJob = result.job;
+    let sent = false;
+    try {
+      const r = await sendJobForApproval(result.job, session);
+      if (r.ok) { finalJob = r.job; sent = true; }
+    } catch { /* the job is saved; the job screen offers the send again */ }
+    setSaving(false);
+    onCreated(finalJob, true, sent ? "Saved — job card sent" : "Saved");
   };
-
-  if (createdJob) {
-    return (
-      <div className="mrcap-view" style={{ padding: "4px 18px 30px" }}>
-        <SectionTitle>Job Card for Customer</SectionTitle>
-        <div style={{ ...cardStyle, padding: 14, marginBottom: 14, display: "flex", alignItems: "center", gap: 10 }}>
-          <CheckCircle2 size={20} color={COLORS.successText} style={{ flexShrink: 0 }} />
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 14, fontWeight: 700, color: COLORS.ink }}>Job card saved</div>
-            <div style={{ fontSize: 12.5, color: COLORS.muted, marginTop: 2 }}>
-              <span style={{ fontFamily: MONO_FONT, color: COLORS.gold }}>{createdJob.plate}</span> · {createdJob.makeModel || "Vehicle"} · {createdJob.customerName}
-            </div>
-          </div>
-        </div>
-        <JobApprovalPanel job={createdJob} session={session} onChanged={setCreatedJob} autoSend />
-        <StickyActionBar>
-          <button onClick={() => onCreated(createdJob, true)} className="mrcap-press" style={{ ...primaryBtnStyle, flex: 1, minHeight: 54, borderRadius: 14, display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
-            {createdJob.approvalToken ? "Done" : "Skip for now"} — open job card <ArrowRight size={18} />
-          </button>
-        </StickyActionBar>
-      </div>
-    );
-  }
 
   return (
     <div className="mrcap-view" style={{ padding: "4px 18px 30px" }}>
@@ -8338,6 +8274,7 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
         <LocationPicker location={location} setLocation={setLocation} session={session} />
       </Field>
 
+      <div ref={servicesRef} />
       <Field label="Services — tap all that apply">
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
           {visibleServices(serviceTypes).map((s) => {
@@ -8353,7 +8290,7 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: serviceTypes.length ? 12 : 0 }}>
           {visibleServices(serviceTypes).filter((s) => serviceTypes.includes(s.key)).map((s) => {
-            const candidates = team.filter((m) => m.role === s.role);
+            const candidates = team.filter((m) => m.role === s.role && !isDisabled(m));
             return (
               <div key={s.key} className="mrcap-fade" style={{ background: COLORS.panel, border: `1px solid ${COLORS.line}`, borderRadius: 16, padding: 14 }}>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -8497,7 +8434,7 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
         <div style={{ background: COLORS.panel, border: `1px solid ${COLORS.line}`, borderRadius: 10, padding: 12, maxHeight: 260, overflowY: "auto", marginBottom: 10 }}>
           <div style={{ fontSize: FONT_SIZE.body, color: COLORS.ink, lineHeight: 1.6, whiteSpace: "pre-wrap" }}>{TERMS_AND_CONDITIONS_TEXT}</div>
         </div>
-        <button onClick={() => setTermsAccepted((v) => !v)} aria-pressed={termsAccepted} className="mrcap-press" style={{ display: "flex", alignItems: "center", gap: 12, width: "100%", minHeight: 52, padding: "10px 14px", borderRadius: RADIUS.md, border: `1.5px solid ${termsAccepted ? COLORS.green : COLORS.line}`, background: termsAccepted ? "rgba(74,122,87,0.15)" : COLORS.panel2, cursor: "pointer" }}>
+        <button ref={termsRef} onClick={() => setTermsAccepted((v) => !v)} aria-pressed={termsAccepted} className="mrcap-press" style={{ display: "flex", alignItems: "center", gap: 12, width: "100%", minHeight: 52, padding: "10px 14px", borderRadius: RADIUS.md, border: `1.5px solid ${termsAccepted ? COLORS.green : COLORS.line}`, background: termsAccepted ? "rgba(74,122,87,0.15)" : COLORS.panel2, cursor: "pointer" }}>
           <div style={{ width: 24, height: 24, borderRadius: 6, border: `2px solid ${termsAccepted ? COLORS.green : COLORS.muted}`, background: termsAccepted ? COLORS.green : "transparent", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
             {termsAccepted && <Check size={15} color="#fff" />}
           </div>
@@ -8531,8 +8468,8 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
         ) : (
           <button onClick={onCancel} className="mrcap-press" style={{ ...secondaryBtnStyle, minHeight: 54, borderRadius: 14, padding: "0 16px", background: COLORS.panel }}>Cancel</button>
         )}
-        <button onClick={submit} disabled={!plate.trim() || !customerName.trim() || saving || hasUnresolvedMismatch || !termsAccepted} className="mrcap-press" style={{ ...primaryBtnStyle, flex: 1, minWidth: 0, minHeight: 54, borderRadius: 14, padding: "0 12px", display: "flex", alignItems: "center", justifyContent: "center", gap: 8, opacity: !plate.trim() || !customerName.trim() || hasUnresolvedMismatch || !termsAccepted ? 0.45 : 1 }}>
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{saving ? "Saving…" : !plate.trim() ? "Pick the plate first" : !customerName.trim() ? "Add the customer's name" : hasUnresolvedMismatch ? "Confirm the owner above" : !termsAccepted ? "Accept terms to continue" : !signature && !confirmNoSignature ? "Check in car" : !signature ? "Continue without signature" : "Check in car"}</span>
+        <button onClick={submit} disabled={!plate.trim() || !customerName.trim() || saving || hasUnresolvedMismatch} className="mrcap-press" style={{ ...primaryBtnStyle, flex: 1, minWidth: 0, minHeight: 54, borderRadius: 14, padding: "0 12px", display: "flex", alignItems: "center", justifyContent: "center", gap: 8, opacity: !plate.trim() || !customerName.trim() || hasUnresolvedMismatch || !serviceTypes.length || !termsAccepted ? 0.45 : 1 }}>
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{saving ? "Saving…" : !plate.trim() ? "Pick the plate first" : !customerName.trim() ? "Add the customer's name" : hasUnresolvedMismatch ? "Confirm the owner above" : !serviceTypes.length ? "Pick a service" : !termsAccepted ? "Tick \"Customer agrees\"" : !signature && !confirmNoSignature ? "Check in car" : !signature ? "Continue without signature" : "Check in car"}</span>
         </button>
       </StickyActionBar>
     </div>
@@ -9745,7 +9682,7 @@ function JobDetail({ id, initialJob, session, team, onChanged, onBack, canArchiv
 
               {s.reviewerRole && done && (
                 <div style={{ marginTop: 8, textAlign: "center", fontSize: 12.5, color: review ? COLORS.successText : COLORS.gold }}>
-                  {review ? `✓ ${s.reviewerNote}` : `Waiting on ${s.reviewerNote.replace("Reviewed by ", "")}'s review`}
+                  {review ? `✓ Reviewed by ${review.by || "the office"}` : "Waiting on the office's review"}
                 </div>
               )}
 
@@ -9803,7 +9740,7 @@ function JobDetail({ id, initialJob, session, team, onChanged, onBack, canArchiv
       {/* ---- Case file hero: plate, make/model, customer with one-tap call / WhatsApp ---- */}
       <section className="mrcap-rise" style={{ padding: "18px 0 14px", display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-          <span style={{ ...eyebrowStyle, color: COLORS.gold, letterSpacing: 2 }}>Case File</span>
+          <span data-testid="job-hero" style={{ ...eyebrowStyle, color: COLORS.gold, letterSpacing: 2 }}>Job</span>
           {(job.invoiceAmount || Object.keys(job.treatmentPrices || {}).length > 0 || (job.parts || []).length > 0) && (
             <div style={{ textAlign: "right" }}>
               <div style={{ fontFamily: MONO_FONT, fontWeight: 600, fontSize: 18, color: COLORS.gold }}>
@@ -9884,7 +9821,7 @@ function JobDetail({ id, initialJob, session, team, onChanged, onBack, canArchiv
       )}
 
       {/* ---- Note for the team (shows on the Dispatch TV; never customer-facing) ---- */}
-      {!isLast && (isFloorLead(session) || currentFloorNote(job.history)) && (
+      {!isLast && stage.key !== "ready" && (isFloorLead(session) || currentFloorNote(job.history)) && (
         <section aria-label="Note for the team" data-testid="floor-note-box" style={{ ...cardStyle, padding: 14, marginBottom: 14 }}>
           <div style={{ ...eyebrowStyle, marginBottom: 8 }}>Note for the team</div>
           <FloorNoteEditor note={currentFloorNote(job.history)} canEdit={isFloorLead(session)} onSave={saveFloorNote} />
@@ -9943,7 +9880,7 @@ function JobDetail({ id, initialJob, session, team, onChanged, onBack, canArchiv
           )}
         </div>
       )}
-      {(stage.key === "intake" || stage.key === "parts_removal") && (
+      {(stage.key === "intake" || stage.key === "parts_removal") && !job.approvalSentAt && (
         <>
           <WhatsAppSendButton
             phone={job.customerPhone}
@@ -9999,7 +9936,7 @@ function JobDetail({ id, initialJob, session, team, onChanged, onBack, canArchiv
             {activeServices.map((s) => {
               const assignedId = (job.assignedTo || {})[s.key];
               const assignedMember = team.find((m) => m.id === assignedId);
-              const candidates = team.filter((m) => m.role === s.role);
+              const candidates = team.filter((m) => m.role === s.role && (!isDisabled(m) || m.id === assignedId));
               const complete = isServiceComplete(s);
               const review = (job.serviceReviewed || {})[s.key];
               const needsReview = s.reviewerRole && job.serviceDone[s.key] && !review;
@@ -10081,7 +10018,7 @@ function JobDetail({ id, initialJob, session, team, onChanged, onBack, canArchiv
                     <div style={{ padding: "0 12px 12px 14px" }}>
                       {review ? (
                         <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: COLORS.successText }}>
-                          <CheckCircle2 size={14} color={COLORS.successText} /> {s.reviewerNote} — {review.by}
+                          <CheckCircle2 size={14} color={COLORS.successText} /> Reviewed by {review.by || "the office"}
                         </div>
                       ) : canReview && s.key === "ppf" ? (
                         <PPFReviewerPanel job={job} onApprove={(extra) => reviewService("ppf", extra)} onSendBack={sendBackPpf} />
@@ -10090,7 +10027,7 @@ function JobDetail({ id, initialJob, session, team, onChanged, onBack, canArchiv
                           Confirm review
                         </button>
                       ) : (
-                        <div style={{ fontSize: 12, color: COLORS.gold }}>Waiting on {s.reviewerNote.replace("Reviewed by ", "")}'s review</div>
+                        <div style={{ fontSize: 12, color: COLORS.gold }}>Waiting on the office's review</div>
                       )}
                     </div>
                   )}
@@ -10217,14 +10154,14 @@ function JobDetail({ id, initialJob, session, team, onChanged, onBack, canArchiv
         </section>
       )}
 
-      {hasPermission(session, team, "statusUpdate") && (
+      {hasPermission(session, team, "statusUpdate") && stage.key !== "ready" && (
         <section ref={updateRef} style={{ ...cardStyle, marginBottom: 16, scrollMarginTop: 70 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 3 }}>
             <MessageSquare size={15} color={COLORS.gold} />
             <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 16, color: COLORS.ink }}>Admin Update</div>
           </div>
           <div style={{ fontSize: 12, color: COLORS.muted, marginBottom: 12, lineHeight: 1.45 }}>
-            Internal only — posts to the Live Updates admin board, not shown to the customer. Pick one or type your own.
+            For the office only — the customer never sees it. Pick one or type your own.
           </div>
 
           {(job.history || []).filter((h) => h.stage === "progress_update").slice(-3).reverse().length > 0 && (
@@ -10467,7 +10404,7 @@ function JobDetail({ id, initialJob, session, team, onChanged, onBack, canArchiv
               )}
               {job.stageIndex > 0 && hasPermission(session, team, "sendBack") && (
                 <button onClick={() => setShowReverseConfirm((v) => !v)} className="mrcap-press" style={{ ...secondaryBtnStyle, flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 7, color: COLORS.dangerText, border: "1px solid rgba(214,106,86,0.4)" }}>
-                  <ChevronLeft size={15} /> Send Back
+                  <ChevronLeft size={15} /> Back one stage
                 </button>
               )}
             </div>
@@ -10537,7 +10474,7 @@ function JobDetail({ id, initialJob, session, team, onChanged, onBack, canArchiv
             return (
               <div key={i} style={{ position: "relative", paddingBottom: 14 }}>
                 <span aria-hidden="true" style={{ position: "absolute", left: -20, top: 4, width: 12, height: 12, borderRadius: "50%", background: i === 0 ? dot : COLORS.paper, border: `2px solid ${dot}`, boxSizing: "border-box" }} />
-                <div style={{ fontSize: 13.5, color: COLORS.ink, lineHeight: 1.35 }}><b style={{ fontWeight: 600 }}>{h.label}</b> · {h.by} <span style={{ color: COLORS.muted }}>({ROLE_DEFS[h.role]?.label || h.role})</span></div>
+                <div style={{ fontSize: 13.5, color: COLORS.ink, lineHeight: 1.35 }}><b style={{ fontWeight: 600 }}>{historyHeadline(h)}</b> · {h.by} <span style={{ color: COLORS.muted }}>({ROLE_DEFS[h.role]?.label || h.role})</span></div>
                 {(h.note || h.stage === "floor_note") && <div style={{ fontSize: 12.5, color: COLORS.muted, marginTop: 1, lineHeight: 1.4 }}>{h.note || "Cleared"}</div>}
                 <div style={{ fontSize: 11, color: COLORS.muted, marginTop: 2, fontFamily: MONO_FONT }}>{fmtTime(h.at)}</div>
               </div>
@@ -10548,7 +10485,7 @@ function JobDetail({ id, initialJob, session, team, onChanged, onBack, canArchiv
 
       {!isLast ? (
         <StickyActionBar>
-          {hasPermission(session, team, "statusUpdate") && (
+          {hasPermission(session, team, "statusUpdate") && stage.key !== "ready" && (
             <button onClick={() => updateRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })} className="mrcap-press" aria-label="Post update" title="Post update" style={{ ...secondaryBtnStyle, width: 54, minHeight: 54, padding: 0, background: COLORS.panel, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
               <MessageSquare size={20} color={COLORS.gold} />
             </button>
@@ -10568,7 +10505,7 @@ function JobDetail({ id, initialJob, session, team, onChanged, onBack, canArchiv
             if (waitingHere) return <button onClick={() => setAssignOpen(true)} data-testid="job-primary" className="mrcap-press" style={bigBtn}>{namesHere.length ? "Assign · change" : "Assign technician"}</button>;
             if (inQcHere) return approverHere
               ? <button onClick={passQcHere} disabled={busy} data-testid="job-primary" className="mrcap-press" style={{ ...bigBtn, opacity: busy ? 0.6 : 1 }}>{busy ? "Saving…" : "Pass QC"}</button>
-              : hint("In QC. Waiting for Noel, Reagen or Ahmed to pass it.");
+              : hint("In QC. Waiting for a manager to pass it.");
             if (readyHere) {
               if (readyHere.told) return <button onClick={() => setConfirmCollect(true)} disabled={busy} data-testid="job-primary" className="mrcap-press" style={{ ...bigBtn, opacity: busy ? 0.6 : 1 }}>Collected</button>;
               const label = readyHere.remind ? "Remind" : "Tell customer";
@@ -10686,7 +10623,7 @@ function ArchiveScreen({ index, onOpen, onBack }) {
     <div className="mrcap-view" style={{ padding: "0 18px 30px" }}>
       <SectionTitle>Archive</SectionTitle>
       <div style={{ fontSize: 12.5, color: COLORS.muted, marginTop: -10, marginBottom: 14, display: "flex", alignItems: "center", gap: 6 }}>
-        <Lock size={12} /> Visible only to you, Ahmed, Laani, and Suhail
+        <Lock size={12} /> Visible only to the office
       </div>
       <div style={{ position: "relative", marginBottom: 14 }}>
         <Search size={16} color={COLORS.muted} style={{ position: "absolute", left: 14, top: 15, pointerEvents: "none" }} />
@@ -11745,7 +11682,7 @@ function AnnouncementComposer({ session, team, onBack }) {
 
       {audienceType === "staff" && (
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 16 }}>
-          {team.filter((m) => m.active !== false).map((m) => (
+          {team.filter((m) => m.active !== false && !isDisabled(m)).map((m) => (
             <button
               key={m.id}
               onClick={() => toggleStaff(m.id)}
@@ -13411,8 +13348,8 @@ function BillingAccessPanel({ team, setTeam }) {
     if (!res.ok) { setError(res.error); return; }
     setTeam((cur) => cur.map((x) => (x.id === m.id ? { ...x, permissions: next } : x)));
   };
-  const always = team.filter((m) => m.role === "admin" || m.role === "accountant");
-  const others = team.filter((m) => m.role !== "admin" && m.role !== "accountant");
+  const always = team.filter((m) => !isDisabled(m) && (m.role === "admin" || m.role === "accountant"));
+  const others = team.filter((m) => !isDisabled(m) && m.role !== "admin" && m.role !== "accountant");
   return (
     <>
       <div style={{ ...billCard, fontSize: 12.5, color: COLORS.muted, lineHeight: 1.55 }}>
@@ -14735,8 +14672,10 @@ async function sendSmartechMessage(session, body, attachments) {
     let targetMemberIds = ["jobish"];
     if (isSmartechPortal(session) || session.id === "jobish") {
       // Everyone who sees the thread in their Live feed: admins + Ahmed/Laani.
-      const admins = await sbFetch("team_members?select=id&role=eq.admin");
-      targetMemberIds = [...new Set([...(admins.ok ? (admins.data || []).map((m) => m.id) : ["owner", "suhail"]), "ahmed", "laani"])];
+      const office = await sbFetch("team_members?select=id,role,permissions");
+      targetMemberIds = office.ok && office.data
+        ? office.data.filter((m) => !isDisabled(m) && (m.role === "admin" || m.role === "intake" || isManager(m))).map((m) => m.id)
+        : ["owner", "suhail"];
     }
     sendPushNotification({ senderId: session.id, title: `${session.name} · Smartech Chat`, body: body || "Sent a photo", targetMemberIds }).catch(() => {});
   }
@@ -14796,7 +14735,7 @@ function SmartechChatScreen({ session, onBack }) {
         <ChevronLeft size={16} /> Back
       </button>
       <SectionTitle>Smartech Chat</SectionTitle>
-      <div style={{ fontSize: 11.5, color: COLORS.muted, marginTop: -10, marginBottom: 16 }}>Straight to the Mr.CAP office (admin, Ahmed, Laani) — one shared thread, not tied to a specific car.</div>
+      <div style={{ fontSize: 11.5, color: COLORS.muted, marginTop: -10, marginBottom: 16 }}>Straight to the Mr.CAP office — one shared thread, not tied to a specific car.</div>
 
       <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 8, marginBottom: 14 }}>
         {loading && <SkeletonRows count={3} height={50} />}
@@ -15440,7 +15379,10 @@ function TeamScreen({ team, setTeam, session, onBack, onImport, onServices, canS
   // old PIN until they set a new one) and confirms after, same as every
   // other destructive action in this app already does.
   const [confirmResetId, setConfirmResetId] = useState(null);
-  const [confirmRemoveId, setConfirmRemoveId] = useState(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState(null); // hard delete (Removed staff section only)
+  const [confirmDisableId, setConfirmDisableId] = useState(null); // remove access
+  const [removedOpen, setRemovedOpen] = useState(false);
+  const [teamNotice, setTeamNotice] = useState("");
   const [busyMemberId, setBusyMemberId] = useState(null);
   const [pinActionDone, setPinActionDone] = useState(null); // { id, label } — brief success flash
   const [dashboardMode, setDashboardMode] = useState("auto"); // for the Add member form
@@ -15500,12 +15442,37 @@ function TeamScreen({ team, setTeam, session, onBack, onImport, onServices, canS
     const next = team.map((m) => (m.id === id ? { ...m, dashboardMode: mode } : m));
     await persistTeam(next, "the dashboard change");
   };
+  const toggleManager = async (id) => {
+    if (session.role !== "admin" || id === "owner") return;
+    const next = team.map((m) => (m.id === id ? { ...m, permissions: { ...(m.permissions || {}), manager: !m.permissions?.manager } } : m));
+    await persistTeam(next, "the manager change");
+  };
   const togglePermission = async (id, key) => {
     const next = team.map((m) => (m.id === id ? { ...m, permissions: { ...m.permissions, [key]: !m.permissions?.[key] } } : m));
     await persistTeam(next, "the permission change");
   };
+  // Without the Team permission (a manager who may only remove access) the screen is a read-only list.
+  const ro = !hasPermission(session, team, "team");
+  const canDisable = (m) => canRemoveAccess(session) && m.id !== "owner" && m.id !== session.id && !isDisabled(m) && (m.role !== "admin" || session.role === "admin");
+  const changeAccess = async (id, disabled) => {
+    const target = team.find((m) => m.id === id);
+    if (!target) return;
+    setBusyMemberId(id);
+    setTeamError(""); setTeamNotice("");
+    const res = await setMemberAccess(id, disabled);
+    setBusyMemberId(null);
+    setConfirmDisableId(null);
+    if (!res.ok) { setTeamError(res.error); return; }
+    setTeam((cur) => cur.map((m) => {
+      if (m.id !== id) return m;
+      const perms = (res.member && res.member.permissions) ? res.member.permissions : { ...(m.permissions || {}), disabled };
+      return { ...m, permissions: perms };
+    }));
+    setTeamNotice(disabled ? `${target.name} can no longer log in` : `${target.name} has their access back`);
+    setTimeout(() => setTeamNotice(""), 6000);
+  };
   const removeMember = async (id) => {
-    if (id === session.id) return;
+    if (id === session.id || id === "owner" || session.role !== "admin") return;
     const target = team.find((m) => m.id === id);
     if (!target) return;
     // Never remove the only administrator — nobody would be left who can
@@ -15535,7 +15502,7 @@ function TeamScreen({ team, setTeam, session, onBack, onImport, onServices, canS
   // Who can't log in: still assignable and still shown for no-PIN taps on the
   // dispatch tablet. Admins (and the person using this screen) always keep a login.
   const setNameOnly = async (id, on) => {
-    if (on && (ALWAYS_PIN_IDS.includes(id) || (team.find((m) => m.id === id) || {}).role === "admin")) return;
+    if (on && needsPin(team.find((m) => m.id === id))) return;
     const next = team.map((m) => (m.id === id ? { ...m, permissions: { ...(m.permissions || {}), nameOnly: on } } : m));
     await persistTeam(next, on ? "moving them to Name only" : "giving them a PIN login");
   };
@@ -15556,28 +15523,32 @@ function TeamScreen({ team, setTeam, session, onBack, onImport, onServices, canS
         </div>
       )}
 
-      {canServices && (
+      {teamNotice && (
+        <div role="status" className="mrcap-fade" style={{ background: "rgba(74,122,87,0.14)", border: `1px solid ${COLORS.green}`, borderRadius: 10, padding: "10px 12px", marginBottom: 14, fontSize: 12.5, color: COLORS.successText, fontWeight: 600 }}>{teamNotice}</div>
+      )}
+
+      {!ro && canServices && (
         <button onClick={onServices} className="mrcap-press" style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, width: "100%", padding: "11px", borderRadius: 10, border: `1.5px dashed ${COLORS.gold}`, background: "rgba(201,162,39,0.1)", color: COLORS.gold, fontWeight: 600, fontSize: 13, cursor: "pointer", marginBottom: 10 }}>
           <Wrench size={15} /> Services & Pricing
         </button>
       )}
-      {session.id === "owner" && (
+      {!ro && session.id === "owner" && (
         <button onClick={onActivityLog} className="mrcap-press" style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, width: "100%", padding: "11px", borderRadius: 10, border: `1.5px dashed ${COLORS.gold}`, background: "rgba(201,162,39,0.1)", color: COLORS.gold, fontWeight: 600, fontSize: 13, cursor: "pointer", marginBottom: 10 }}>
           <ShieldAlert size={15} /> Activity Log
         </button>
       )}
-      {session.role === "admin" && (
+      {!ro && session.role === "admin" && (
         <button onClick={onNotify} className="mrcap-press" style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, width: "100%", padding: "11px", borderRadius: 10, border: `1.5px dashed ${COLORS.gold}`, background: "rgba(201,162,39,0.1)", color: COLORS.gold, fontWeight: 600, fontSize: 13, cursor: "pointer", marginBottom: 10 }}>
           <Bell size={15} /> Send Notification
         </button>
       )}
-      <button onClick={onImport} className="mrcap-press" style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, width: "100%", padding: "11px", borderRadius: 10, border: `1.5px dashed ${COLORS.gold}`, background: "rgba(201,162,39,0.1)", color: COLORS.gold, fontWeight: 600, fontSize: 13, cursor: "pointer", marginBottom: 18 }}>
+      {!ro && <button onClick={onImport} className="mrcap-press" style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, width: "100%", padding: "11px", borderRadius: 10, border: `1.5px dashed ${COLORS.gold}`, background: "rgba(201,162,39,0.1)", color: COLORS.gold, fontWeight: 600, fontSize: 13, cursor: "pointer", marginBottom: 18 }}>
         <Upload size={15} /> Import Historical Data
-      </button>
+      </button>}
 
       {[
-        { key: "pin", title: "Logs in with a PIN", note: null, list: team.filter((m) => !isNameOnly(m)) },
-        { key: "nameonly", title: "Name only", note: "These people can't log in. They still show up when you assign work and on the dispatch tablet.", list: team.filter((m) => isNameOnly(m)) },
+        { key: "pin", title: "Logs in with a PIN", note: null, list: team.filter((m) => !isNameOnly(m) && !isDisabled(m)) },
+        { key: "nameonly", title: "Name only", note: "These people can't log in. They still show up when you assign work and on the dispatch tablet.", list: team.filter((m) => isNameOnly(m) && !isDisabled(m)) },
       ].map((group) => (
       <div key={group.key} data-testid={`team-group-${group.key}`} style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 20 }}>
         <div>
@@ -15588,8 +15559,9 @@ function TeamScreen({ team, setTeam, session, onBack, onImport, onServices, canS
         {group.list.map((m) => {
           const isAdmin = m.role === "admin";
           const nameOnly = isNameOnly(m);
+          const ownerLocked = m.id === "owner" && session.id !== "owner";
           return (
-            <div key={m.id} style={{ borderRadius: 12, border: `1px solid ${COLORS.line}`, background: COLORS.panel, overflow: "hidden" }}>
+            <div key={m.id} data-testid={`team-row-${m.id}`} style={{ borderRadius: 12, border: `1px solid ${COLORS.line}`, background: COLORS.panel, overflow: "hidden" }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "11px 12px", borderBottom: `1px solid ${COLORS.line}` }}>
                 {editingId === m.id ? (
                   <div style={{ display: "flex", gap: 6, flex: 1, alignItems: "center" }}>
@@ -15604,6 +15576,8 @@ function TeamScreen({ team, setTeam, session, onBack, onImport, onServices, canS
                       <div style={{ display: "flex", gap: 5, alignItems: "center", marginTop: 2, flexWrap: "wrap" }}>
                         <Pill bg={`${ROLE_DEFS[m.role].color}33`} fg={ROLE_DEFS[m.role].color}>{ROLE_DEFS[m.role].label}</Pill>
                         {m.specialty && <span style={{ fontSize: 10.5, color: COLORS.gold, fontWeight: 600 }}>· {m.specialty}</span>}
+                        {m.id === "owner" && <Pill bg="rgba(201,162,39,0.18)" fg={COLORS.gold}>Owner — protected</Pill>}
+                        {isManager(m) && <Pill bg="rgba(201,162,39,0.18)" fg={COLORS.gold}>Manager</Pill>}
                         {m.locked && <Pill bg="rgba(168,64,47,0.2)" fg={COLORS.red}>Locked</Pill>}
                         {!m.locked && m.failedAttempts > 0 && (
                           <span style={{ fontSize: 10, color: COLORS.muted }}>{m.failedAttempts}/5 wrong PIN{m.failedAttempts === 1 ? "" : "s"}</span>
@@ -15611,16 +15585,16 @@ function TeamScreen({ team, setTeam, session, onBack, onImport, onServices, canS
                       </div>
                     </div>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                      <button onClick={() => startEdit(m)} className="mrcap-press" style={{ fontSize: 11, color: COLORS.ink, background: "none", border: `1px solid ${COLORS.line}`, borderRadius: 7, padding: "5px 7px", cursor: "pointer" }}>Rename</button>
-                      {m.locked && (
+                      {!ro && !ownerLocked && <button onClick={() => startEdit(m)} className="mrcap-press" style={{ fontSize: 11, color: COLORS.ink, background: "none", border: `1px solid ${COLORS.line}`, borderRadius: 7, padding: "5px 7px", cursor: "pointer" }}>Rename</button>}
+                      {!ro && m.locked && !ownerLocked && (
                         <button onClick={() => unlockMember(m.id)} disabled={busyMemberId === m.id} className="mrcap-press" style={{ fontSize: 11, color: COLORS.green, background: "none", border: `1px solid ${COLORS.green}`, borderRadius: 7, padding: "5px 7px", cursor: busyMemberId === m.id ? "default" : "pointer", opacity: busyMemberId === m.id ? 0.6 : 1, fontWeight: 600 }}>{busyMemberId === m.id ? "…" : "Unlock"}</button>
                       )}
-                      {session.role === "admin" && !isAdmin && m.id !== session.id && !ALWAYS_PIN_IDS.includes(m.id) && (
+                      {!ro && session.role === "admin" && !isAdmin && m.id !== session.id && !needsPin(m) && (
                         <button onClick={() => setNameOnly(m.id, !nameOnly)} className="mrcap-press" data-testid={`nameonly-toggle-${m.id}`} style={{ fontSize: 11, color: COLORS.gold, background: "none", border: `1px solid ${COLORS.gold}`, borderRadius: 7, padding: "5px 7px", cursor: "pointer" }}>{nameOnly ? "Give a PIN login" : "Make name only"}</button>
                       )}
-                      {!nameOnly && <button onClick={() => setConfirmResetId(m.id)} disabled={busyMemberId === m.id} className="mrcap-press" style={{ fontSize: 11, color: COLORS.muted, background: "none", border: `1px solid ${COLORS.line}`, borderRadius: 7, padding: "5px 7px", cursor: busyMemberId === m.id ? "default" : "pointer", opacity: busyMemberId === m.id ? 0.6 : 1 }}>Reset PIN</button>}
-                      {m.id !== session.id && (
-                        <button onClick={() => setConfirmRemoveId(m.id)} disabled={busyMemberId === m.id} className="mrcap-press" style={{ fontSize: 11, color: COLORS.red, background: "none", border: `1px solid ${COLORS.line}`, borderRadius: 7, padding: "5px 7px", cursor: "pointer" }}>Remove</button>
+                      {!ro && !nameOnly && !ownerLocked && <button onClick={() => setConfirmResetId(m.id)} disabled={busyMemberId === m.id} className="mrcap-press" style={{ fontSize: 11, color: COLORS.muted, background: "none", border: `1px solid ${COLORS.line}`, borderRadius: 7, padding: "5px 7px", cursor: busyMemberId === m.id ? "default" : "pointer", opacity: busyMemberId === m.id ? 0.6 : 1 }}>Reset PIN</button>}
+                      {canDisable(m) && (
+                        <button onClick={() => setConfirmDisableId(m.id)} disabled={busyMemberId === m.id} data-testid={`remove-access-${m.id}`} className="mrcap-press" style={{ fontSize: 11, color: "#fff", background: COLORS.red, border: "none", borderRadius: 7, padding: "5px 8px", cursor: "pointer", fontWeight: 600 }}>Remove access</button>
                       )}
                     </div>
                   </>
@@ -15630,14 +15604,14 @@ function TeamScreen({ team, setTeam, session, onBack, onImport, onServices, canS
               {/* Reset PIN is disruptive — they can't log in with their old
                   PIN again until they set a new one — so it asks first
                   instead of firing silently on a single tap. */}
-              {confirmRemoveId === m.id && (
-                <div style={{ padding: "10px 12px", borderBottom: `1px solid ${COLORS.line}`, background: "rgba(168,64,47,0.12)" }}>
-                  <div style={{ fontSize: 12, color: COLORS.ink, marginBottom: 8, lineHeight: 1.45 }}>Remove {m.name}? They won't be able to log in any more. Their name stays on past jobs and history.</div>
+              {confirmDisableId === m.id && (
+                <div role="alertdialog" style={{ padding: "10px 12px", borderBottom: `1px solid ${COLORS.line}`, background: "rgba(168,64,47,0.12)" }}>
+                  <div style={{ fontSize: 12, color: COLORS.ink, marginBottom: 8, lineHeight: 1.45 }}>Remove {m.name}'s access? They'll be logged out on every phone and PC within a minute and can't log in again. Their name stays on old jobs.</div>
                   <div style={{ display: "flex", gap: 8 }}>
-                    <button onClick={() => removeMember(m.id)} disabled={busyMemberId === m.id} className="mrcap-press" style={{ fontSize: 11.5, color: "#fff", background: COLORS.red, border: "none", borderRadius: 7, padding: "7px 11px", cursor: "pointer", fontWeight: 600 }}>
-                      {busyMemberId === m.id ? "Removing…" : "Yes, remove"}
+                    <button onClick={() => changeAccess(m.id, true)} disabled={busyMemberId === m.id} data-testid="confirm-remove-access" className="mrcap-press" style={{ fontSize: 11.5, color: "#fff", background: COLORS.red, border: "none", borderRadius: 7, padding: "7px 11px", cursor: "pointer", fontWeight: 600 }}>
+                      {busyMemberId === m.id ? "Removing…" : "Yes, remove access"}
                     </button>
-                    <button onClick={() => setConfirmRemoveId(null)} disabled={busyMemberId === m.id} className="mrcap-press" style={{ fontSize: 11.5, color: COLORS.muted, background: "none", border: `1px solid ${COLORS.line}`, borderRadius: 7, padding: "7px 11px", cursor: "pointer" }}>Cancel</button>
+                    <button onClick={() => setConfirmDisableId(null)} disabled={busyMemberId === m.id} className="mrcap-press" style={{ fontSize: 11.5, color: COLORS.muted, background: "none", border: `1px solid ${COLORS.line}`, borderRadius: 7, padding: "7px 11px", cursor: "pointer" }}>Cancel</button>
                   </div>
                 </div>
               )}
@@ -15663,22 +15637,23 @@ function TeamScreen({ team, setTeam, session, onBack, onImport, onServices, canS
                   toggleable. Admins always show every permission as
                   locked-on, matching "God's Eye always has everything,
                   can't be turned off" exactly. */}
-              <div style={{ padding: "10px 12px", display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              {!ro && <div style={{ padding: "10px 12px", display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
                 {PERMISSIONS.map((p) => {
                   const on = isAdmin ? true : !!m.permissions?.[p.key];
+                  const lockedPerm = isAdmin || ownerLocked;
                   return (
                     <button
                       key={p.key}
-                      onClick={() => !isAdmin && togglePermission(m.id, p.key)}
-                      disabled={isAdmin}
+                      onClick={() => !lockedPerm && togglePermission(m.id, p.key)}
+                      disabled={lockedPerm}
                       className="mrcap-press"
                       style={{
                         display: "flex", alignItems: "center", gap: 6, padding: "6px 8px", borderRadius: 7,
                         border: `1px solid ${on ? COLORS.gold : COLORS.line}`,
                         background: on ? "rgba(201,162,39,0.12)" : COLORS.panel2,
                         color: on ? COLORS.gold : COLORS.muted,
-                        fontSize: 11, fontWeight: 600, cursor: isAdmin ? "default" : "pointer",
-                        opacity: isAdmin ? 0.85 : 1, textAlign: "left",
+                        fontSize: 11, fontWeight: 600, cursor: lockedPerm ? "default" : "pointer",
+                        opacity: lockedPerm ? 0.85 : 1, textAlign: "left",
                       }}
                     >
                       {on ? <Check size={11} /> : <div style={{ width: 11, height: 11, borderRadius: 3, border: `1.5px solid ${COLORS.line}`, flexShrink: 0 }} />}
@@ -15686,23 +15661,73 @@ function TeamScreen({ team, setTeam, session, onBack, onImport, onServices, canS
                     </button>
                   );
                 })}
-              </div>
+              </div>}
+
+              {!ro && session.role === "admin" && !isAdmin && m.id !== "owner" && (
+                <label style={{ display: "flex", alignItems: "center", gap: 8, padding: "0 12px 12px", fontSize: 12.5, color: COLORS.ink, cursor: "pointer" }}>
+                  <input type="checkbox" data-testid={`manager-toggle-${m.id}`} checked={isManager(m)} onChange={() => toggleManager(m.id)} style={{ width: 18, height: 18 }} />
+                  Manager <span style={{ color: COLORS.muted, fontSize: 11.5 }}>— runs the floor, passes QC, can remove staff access</span>
+                </label>
+              )}
 
               {/* Which screens this person sees — full admin-style
                   dashboard/case file, or the stripped-down workshop-floor
                   view. "Auto" follows their role (admin/intake get the
                   full view, everyone else workshop) — set it explicitly
                   here to override that for just this one person. */}
+              {!ro && !ownerLocked && (
               <div style={{ padding: "0 12px 12px" }}>
                 <div style={{ fontSize: 10.5, color: COLORS.muted, textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 6 }}>Dashboard view</div>
                 <DashboardModePicker value={m.dashboardMode || "auto"} onChange={(mode) => changeDashboardMode(m.id, mode)} />
               </div>
+              )}
             </div>
           );
         })}
       </div>
       ))}
 
+      {team.some((m) => isDisabled(m)) && (
+        <div data-testid="team-removed" style={{ marginBottom: 20 }}>
+          <button onClick={() => setRemovedOpen((o) => !o)} aria-expanded={removedOpen} className="mrcap-press" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", padding: "11px 12px", borderRadius: 12, border: `1px solid ${COLORS.line}`, background: COLORS.panel, color: COLORS.muted, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>
+            <span>Removed staff ({team.filter((m) => isDisabled(m)).length})</span>
+            <ChevronDown size={16} style={{ transform: removedOpen ? "rotate(180deg)" : "none" }} />
+          </button>
+          {removedOpen && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
+              {team.filter((m) => isDisabled(m)).map((m) => (
+                <div key={m.id} data-testid={`removed-row-${m.id}`} style={{ borderRadius: 12, border: `1px solid ${COLORS.line}`, background: COLORS.panel, padding: "10px 12px" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div>
+                      <div style={{ fontFamily: MONO_FONT, fontSize: 14, fontWeight: 600, color: COLORS.muted }}>{m.name}</div>
+                      <div style={{ fontSize: 11, color: COLORS.muted }}>{(ROLE_DEFS[m.role] || {}).label || m.role} · access removed</div>
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      {session.role === "admin" && (
+                        <button onClick={() => changeAccess(m.id, false)} disabled={busyMemberId === m.id} data-testid={`restore-access-${m.id}`} className="mrcap-press" style={{ fontSize: 11, color: COLORS.green, background: "none", border: `1px solid ${COLORS.green}`, borderRadius: 7, padding: "5px 8px", cursor: "pointer", fontWeight: 600 }}>{busyMemberId === m.id ? "…" : "Give access back"}</button>
+                      )}
+                      {session.role === "admin" && m.id !== "owner" && m.id !== session.id && (
+                        <button onClick={() => setConfirmRemoveId(m.id)} disabled={busyMemberId === m.id} className="mrcap-press" style={{ fontSize: 11, color: COLORS.red, background: "none", border: `1px solid ${COLORS.line}`, borderRadius: 7, padding: "5px 8px", cursor: "pointer" }}>Delete forever</button>
+                      )}
+                    </div>
+                  </div>
+                  {confirmRemoveId === m.id && (
+                    <div style={{ marginTop: 10, padding: "10px 12px", borderRadius: 8, background: "rgba(168,64,47,0.12)" }}>
+                      <div style={{ fontSize: 12, color: COLORS.ink, marginBottom: 8, lineHeight: 1.45 }}>Delete {m.name} forever? This removes them from the team list for good. Their name stays on past jobs and history.</div>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button onClick={() => removeMember(m.id)} disabled={busyMemberId === m.id} className="mrcap-press" style={{ fontSize: 11.5, color: "#fff", background: COLORS.red, border: "none", borderRadius: 7, padding: "7px 11px", cursor: "pointer", fontWeight: 600 }}>{busyMemberId === m.id ? "Deleting…" : "Yes, delete forever"}</button>
+                        <button onClick={() => setConfirmRemoveId(null)} className="mrcap-press" style={{ fontSize: 11.5, color: COLORS.muted, background: "none", border: `1px solid ${COLORS.line}`, borderRadius: 7, padding: "7px 11px", cursor: "pointer" }}>Cancel</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {!ro && (
       <div style={{ background: COLORS.panel, border: `1px solid ${COLORS.line}`, borderRadius: 13, padding: 15 }}>
         <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 600, fontSize: 15, marginBottom: 10, display: "flex", alignItems: "center", gap: 6 }}><UserPlus size={16} color={COLORS.gold} /> Add team member</div>
         <Field label="Name"><input style={inputStyle} value={name} onChange={(e) => setName(e.target.value)} placeholder="Full name" /></Field>
@@ -15718,6 +15743,7 @@ function TeamScreen({ team, setTeam, session, onBack, onImport, onServices, canS
         </Field>
         <button onClick={addMember} disabled={!name.trim()} className="mrcap-press" style={{ ...primaryBtnStyle, width: "100%", opacity: name.trim() ? 1 : 0.5 }}>Add</button>
       </div>
+      )}
     </div>
   );
 }
@@ -15820,7 +15846,7 @@ function SendNotificationScreen({ team, session, onBack }) {
       {audience === "specific" && (
         <Field label={`Recipients${selectedIds.length ? ` (${selectedIds.length} selected)` : ""}`}>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-            {team.map((m) => (
+            {team.filter((m) => !isDisabled(m)).map((m) => (
               <button key={m.id} onClick={() => toggleId(m.id)} className="mrcap-press" style={{ padding: "7px 11px", borderRadius: 999, border: `1.5px solid ${selectedIds.includes(m.id) ? COLORS.gold : COLORS.line}`, background: selectedIds.includes(m.id) ? "rgba(201,162,39,0.15)" : COLORS.panel2, color: selectedIds.includes(m.id) ? COLORS.gold : COLORS.muted, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
                 {m.name}
               </button>
@@ -16427,9 +16453,12 @@ function formatDispatchElapsed(startedAt, now) {
 // Same role-filtering logic used in two places (the column footer isn't
 // there anymore, but the modal's staff picker needs exactly this list),
 // kept as one function so both stay in sync.
-function staffForRole(team, role) {
-  if (role === "detailing") return team.filter((m) => m.role === "detailing");
-  return team.filter((m) => m.role !== "detailing" && m.role !== "admin" && m.role !== "intake");
+// keepIds: people already on the car stay listed even if their access was
+// removed, so they can still be taken off it.
+function staffForRole(team, role, keepIds = []) {
+  const ok = (m) => !isDisabled(m) || keepIds.includes(m.id);
+  if (role === "detailing") return team.filter((m) => m.role === "detailing" && ok(m));
+  return team.filter((m) => ok(m) && m.role !== "detailing" && m.role !== "admin" && m.role !== "intake");
 }
 
 /* ---- Dispatch Board: per-row state ----------------------------------
@@ -16456,8 +16485,7 @@ function staffForRole(team, role) {
 const DISPATCH_NEW_MS = 60 * 60 * 1000; // first shop hour after arrival shows as "New"
 const DISPATCH_QC_LATE_MS = 30 * 60 * 1000; // waiting on QC longer than this pulses
 const DISPATCH_NEW_CAR_WINDOW_MS = 30 * 60 * 1000; // wall-clock: only announce genuinely fresh arrivals
-const QC_APPROVER_IDS = ["noel", "reagen", "ahmed"];
-function isQcApprover(session) { return !!session && QC_APPROVER_IDS.includes(session.id); }
+function isQcApprover(session) { return !!session && (session.role === "admin" || isManager(session)); }
 const QC_FAIL_REASONS = ["Missed a spot", "Swirls or haze left", "Interior not finished", "Fit or gap issue", "Other"];
 
 // The seven colours Mr.CAP can change from the board (key = what's
@@ -16492,7 +16520,7 @@ const DISPATCH_STATES = {
   redo:       { label: "Redo after QC", theme: "progress", pulse: false },
   stale:      { label: "No update", theme: "stale", pulse: true },
   qc:         { label: "Ready for QC", theme: "qc", pulse: false },
-  qclate:     { label: "QC waiting", theme: "qc", pulse: true },
+  qclate:     { label: "QC overdue", theme: "qc", pulse: true },
 };
 // States that sound (once) the moment a row moves into them.
 const DISPATCH_ATTENTION_STATES = ["late", "stale", "qclate"];
@@ -16698,9 +16726,6 @@ ${FONT_IMPORT}
 .dsp-legend-keys i { width: ${du(14, 9)}; height: ${du(14, 9)}; border-radius: 4px; display: inline-block; }
 .dsp-legend-ctl { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-left: auto; max-width: 100%; }
 .dsp-alerts { display: inline-flex; align-items: center; gap: 6px; height: ${du(40, 30)}; padding: 0 ${du(14, 10)}; border-radius: 999px; background: rgba(255,69,58,0.16); color: #FF8A80; font-size: ${du(18, 12)}; font-weight: 700; white-space: nowrap; }
-.dsp-sort { display: flex; gap: 4px; background: ${COLORS.panel2}; border-radius: ${du(14, 10)}; padding: 3px; }
-.dsp-sort button { height: ${du(40, 30)}; padding: 0 ${du(16, 11)}; border-radius: ${du(11, 8)}; font-size: ${du(17, 12)}; font-weight: 700; color: ${COLORS.muted}; white-space: nowrap; }
-.dsp-sort button.on { background: ${COLORS.gold}; color: ${COLORS.darkText}; }
 .dsp-alerts-detail { padding: 8px ${du(40, 14)} 0; font-size: ${du(18, 12)}; color: ${COLORS.muted}; display: flex; flex-direction: column; gap: 3px; }
 
 .dsp-unclass { margin: ${du(18, 12)} ${du(30, 12)} 0; background: #1a1408; border: 1px solid rgba(201,162,39,0.33); border-radius: ${du(22, 12)}; padding: ${du(18, 12)}; }
@@ -17219,7 +17244,7 @@ function DispatchEndOfDayChecklist({ views, session, unclassifiedCount, onAction
 // what to do, damage, photos, parts, who's on it, the one big action for
 // its current state, quick updates, move / hide. Everything the old
 // sheet could do is still here.
-function DispatchDetailModal({ row, info, color, ticketNo, now, session, team, assignedIds, staffOptions, moveOptions, canWriteUpdate, canManageVisibility, canFinishDirect, onClose, onStart, onUnstart, onSendToQc, onPassQc, onFailQc, onFinishDirect, onAssign, onMove, onAddUpdate, onToggleHidden, onSetLocation, onSaveNote, saving }) {
+function DispatchDetailModal({ row, info, color, ticketNo, now, session, team, assignedIds, staffOptions, moveOptions, canWriteUpdate, canManageVisibility, canFinishDirect, onClose, onStart, onStartWith, onUnstart, onSendToQc, onPassQc, onFailQc, onFinishDirect, onAssign, onMove, onAddUpdate, onToggleHidden, onSetLocation, onSaveNote, saving }) {
   const { job, categoryLabel, categoryKey } = row;
   const floorNote = currentFloorNote(job.history);
   const canNote = isFloorLead(session);
@@ -17229,6 +17254,7 @@ function DispatchDetailModal({ row, info, color, ticketNo, now, session, team, a
   const isUnclassified = categoryKey === "_none";
   const [updateText, setUpdateText] = useState("");
   const [failPick, setFailPick] = useState(false);
+  const [whoStarting, setWhoStarting] = useState(false); // "Who's starting?" chooser when nobody is assigned yet
   const [moveOpen, setMoveOpen] = useState(isUnclassified);
   useDispatchEscape(onClose);
   const approver = isQcApprover(session);
@@ -17240,7 +17266,7 @@ function DispatchDetailModal({ row, info, color, ticketNo, now, session, team, a
   const steps = info ? [
     { k: "Assigned", v: assignedIds.length ? assignedIds.map(nameOf).join(", ") : "Nobody yet", s: started ? "done" : "now" },
     { k: "In progress", v: started ? dispatchElapsed(info.startedAt, now) : "Not started", s: inQc ? "done" : started ? "now" : "" },
-    { k: "QC", v: inQc ? `Waiting ${dispatchElapsed(info.qcAt, now)}` : info.redoReason ? "Sent back" : "—", s: inQc ? "now" : "" },
+    { k: "QC", v: inQc ? `In QC ${dispatchElapsed(info.qcAt, now)}` : info.redoReason ? "Sent back" : "—", s: inQc ? "now" : "" },
     { k: "Finished", v: "—", s: "" },
   ] : [];
   const todo = isUnclassified
@@ -17254,7 +17280,7 @@ function DispatchDetailModal({ row, info, color, ticketNo, now, session, team, a
         <div className="dsp-m-top">
           <div style={{ minWidth: 0 }}>
             <div className="dsp-m-eye">
-              {ticketNo ? `Ticket #${ticketNo}` : "Off-site"}{!isUnclassified ? ` · ${categoryLabel}` : " · No service type yet"}
+              {ticketNo ? "" : "Off-site · "}{!isUnclassified ? categoryLabel : "No service type yet"}
               {meta ? <> · <span style={{ color }}>{meta.label}</span></> : null}
             </div>
             <DispatchPlate plate={job.plate} large />
@@ -17270,57 +17296,10 @@ function DispatchDetailModal({ row, info, color, ticketNo, now, session, team, a
 
         {floorNote ? <div className="dsp-fnote" data-testid="dsp-modal-note">{floorNoteLine(floorNote)}</div> : null}
 
-        {canNote && (
-          <div>
-            <div className="dsp-sec-l">Note for the team <em>shows in gold on the TV</em></div>
-            <div className="dsp-chips">
-              {FLOOR_NOTE_CHIPS.map((c) => (
-                <button key={c} type="button" className="dsp-chip dsp-chip-sm" disabled={saving} onClick={() => setNoteText(c)}>{c}</button>
-              ))}
-            </div>
-            <textarea className="dsp-textarea" value={noteText} maxLength={FLOOR_NOTE_MAX} onChange={(e) => setNoteText(e.target.value.slice(0, FLOOR_NOTE_MAX))} placeholder="Or type a short note for the team…" aria-label="Note for the team" rows={2} />
-            <div className="dsp-acts">
-              <button type="button" className="dsp-big dsp-big-gold" disabled={saving || !noteText.trim()} onClick={() => onSaveNote(job, noteText)}>Show on the TV</button>
-              <button type="button" className="dsp-big dsp-big-ghost" disabled={saving || !floorNote} onClick={() => { setNoteText(""); onSaveNote(job, ""); }}>Clear</button>
-            </div>
-          </div>
-        )}
-
-        {!isUnclassified && (
-          <div className="dsp-flow">
-            {steps.map((st) => (
-              <div key={st.k} className={`dsp-step ${st.s}`}><div className="k">{st.k}</div><div className="v">{st.v}</div></div>
-            ))}
-          </div>
-        )}
-
-        <div>
-          <div className="dsp-sec-l">Where is the car?{!knownLocation ? <em>now: {curLocation}</em> : null}</div>
-          <div className="dsp-loc">
-            {DISPATCH_LOCATION_CHOICES.map((c) => (
-              <button key={c.loc} type="button" className={`dsp-locbtn${curLocation === c.loc ? " on" : ""}`} disabled={saving} aria-pressed={curLocation === c.loc} onClick={() => onSetLocation(row, c.loc)}>{c.label}</button>
-            ))}
-          </div>
-        </div>
-
         <div>
           <div className="dsp-sec-l">What to do</div>
           <div className="dsp-boxy">{todo}</div>
         </div>
-
-        {!isUnclassified && job.description ? (
-          <div>
-            <div className="dsp-sec-l">Description</div>
-            <div className="dsp-boxy">{job.description}</div>
-          </div>
-        ) : null}
-
-        {!isUnclassified && job.damageNotes ? (
-          <div>
-            <div className="dsp-sec-l" style={{ color: "#FFB44D" }}>Damage noted at intake</div>
-            <div className="dsp-boxy dsp-dmg">{job.damageNotes}</div>
-          </div>
-        ) : null}
 
         {!isUnclassified && info?.redoReason && !inQc ? (
           <div>
@@ -17328,29 +17307,6 @@ function DispatchDetailModal({ row, info, color, ticketNo, now, session, team, a
             <div className="dsp-boxy dsp-sentback">{info.redoReason}</div>
           </div>
         ) : null}
-
-        {!isUnclassified && photos.length > 0 && (
-          <div>
-            <div className="dsp-sec-l">Photos</div>
-            <div className="dsp-photos">{photos.map((src, i) => <img key={i} src={src} alt="" />)}</div>
-          </div>
-        )}
-
-        {!isUnclassified && job.damageDiagramImage && (
-          <div>
-            <div className="dsp-sec-l">Damage diagram</div>
-            <img className="dsp-diagram" src={job.damageDiagramImage} alt="Damage diagram" />
-          </div>
-        )}
-
-        {!isUnclassified && (job.parts || []).length > 0 && (
-          <div>
-            <div className="dsp-sec-l">Parts on the invoice</div>
-            <div className="dsp-parts">
-              {job.parts.map((p, i) => <div key={p.id || i}>{p.description || "Unnamed part"}{p.qty > 1 ? ` × ${p.qty}` : ""}</div>)}
-            </div>
-          </div>
-        )}
 
         {!isUnclassified && (
           <div>
@@ -17393,24 +17349,43 @@ function DispatchDetailModal({ row, info, color, ticketNo, now, session, team, a
               </div>
             )
           ) : (
-            <div className="dsp-note">Waiting for <b>Noel, Reagen or Ahmed</b> to check it.<br />You are signed in as {session.name}.</div>
+            <div className="dsp-note">Waiting for <b>a manager</b> to check it.<br />You are signed in as {session.name}.</div>
           )
         ) : started ? (
           <div className="dsp-acts">
             <button type="button" className="dsp-big dsp-big-qc" disabled={saving} onClick={() => onSendToQc(row)}>Send to QC</button>
-            <button type="button" className="dsp-big dsp-big-ghost" disabled={saving} onClick={() => onUnstart(row)}>Not started yet</button>
+            <button type="button" className="dsp-big dsp-big-ghost" disabled={saving} onClick={() => onUnstart(row)}>Undo start</button>
           </div>
         ) : (
-          <div className="dsp-acts">
-            <button type="button" className="dsp-big dsp-big-gold" disabled={saving || !assignedIds.length} onClick={() => onStart(row)}>
-              {assignedIds.length ? "Start work" : "Assign someone first"}
-            </button>
-          </div>
+          whoStarting && !assignedIds.length ? (
+            <div data-testid="dsp-who-starting">
+              <div className="dsp-sec-l">Who's starting?</div>
+              {staffOptions.length === 0 ? (
+                <div className="dsp-note" style={{ textAlign: "left" }}>No staff with this role yet. Add them under Team.</div>
+              ) : (
+                <div className="dsp-staff">
+                  {staffOptions.map((m) => (
+                    <button key={m.id} type="button" className="dsp-sbtn" data-testid="dsp-start-as" disabled={saving} onClick={() => { setWhoStarting(false); onStartWith(row, m.id); }}>
+                      <DispatchAvatar id={m.id} name={m.name} />
+                      <span>{m.name}{m.specialty ? <small> · {m.specialty}</small> : null}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              <button type="button" className="dsp-big dsp-big-ghost dsp-big-full" onClick={() => setWhoStarting(false)}>Cancel</button>
+            </div>
+          ) : (
+            <div className="dsp-acts">
+              <button type="button" className="dsp-big dsp-big-gold" disabled={saving} onClick={() => (assignedIds.length ? onStart(row) : setWhoStarting(true))}>
+                Start work
+              </button>
+            </div>
+          )
         ))}
 
         {!isUnclassified && started && !inQc && (
           <div>
-            <div className="dsp-sec-l">Quick update <em>clears the "no update" warning · shows on Live Updates</em></div>
+            <div className="dsp-sec-l">How is it going? <em>tap one so the office knows</em></div>
             <div className="dsp-chips">
               {DISPATCH_UPDATE_PRESETS.map((preset) => (
                 <button key={preset} type="button" className="dsp-chip" disabled={saving} onClick={() => onAddUpdate(row, preset)}>{preset}</button>
@@ -17422,6 +17397,76 @@ function DispatchDetailModal({ row, info, color, ticketNo, now, session, team, a
                 <button type="button" className="dsp-post" disabled={saving || !updateText.trim()} onClick={() => { if (!updateText.trim()) return; onAddUpdate(row, updateText.trim()); setUpdateText(""); }}>Post update</button>
               </>
             )}
+          </div>
+        )}
+
+        {canNote && (
+          <div>
+            <div className="dsp-sec-l">Note for the team <em>shows in gold on the TV</em></div>
+            <div className="dsp-chips">
+              {FLOOR_NOTE_CHIPS.map((c) => (
+                <button key={c} type="button" className="dsp-chip dsp-chip-sm" disabled={saving} onClick={() => setNoteText(c)}>{c}</button>
+              ))}
+            </div>
+            <textarea className="dsp-textarea" value={noteText} maxLength={FLOOR_NOTE_MAX} onChange={(e) => setNoteText(e.target.value.slice(0, FLOOR_NOTE_MAX))} placeholder="Or type a short note for the team…" aria-label="Note for the team" rows={2} />
+            <div className="dsp-acts">
+              <button type="button" className="dsp-big dsp-big-gold" disabled={saving || !noteText.trim()} onClick={() => onSaveNote(job, noteText)}>Show on the TV</button>
+              <button type="button" className="dsp-big dsp-big-ghost" disabled={saving || !floorNote} onClick={() => { setNoteText(""); onSaveNote(job, ""); }}>Clear</button>
+            </div>
+          </div>
+        )}
+
+        {!isUnclassified && (
+          <div className="dsp-flow">
+            {steps.map((st) => (
+              <div key={st.k} className={`dsp-step ${st.s}`}><div className="k">{st.k}</div><div className="v">{st.v}</div></div>
+            ))}
+          </div>
+        )}
+
+        <div>
+          <div className="dsp-sec-l">Where is the car?{!knownLocation ? <em>now: {curLocation}</em> : null}</div>
+          <div className="dsp-loc">
+            {DISPATCH_LOCATION_CHOICES.map((c) => (
+              <button key={c.loc} type="button" className={`dsp-locbtn${curLocation === c.loc ? " on" : ""}`} disabled={saving} aria-pressed={curLocation === c.loc} onClick={() => onSetLocation(row, c.loc)}>{c.label}</button>
+            ))}
+          </div>
+        </div>
+
+        {!isUnclassified && job.description ? (
+          <div>
+            <div className="dsp-sec-l">Description</div>
+            <div className="dsp-boxy">{job.description}</div>
+          </div>
+        ) : null}
+
+        {!isUnclassified && job.damageNotes ? (
+          <div>
+            <div className="dsp-sec-l" style={{ color: "#FFB44D" }}>Damage noted at intake</div>
+            <div className="dsp-boxy dsp-dmg">{job.damageNotes}</div>
+          </div>
+        ) : null}
+
+        {!isUnclassified && photos.length > 0 && (
+          <div>
+            <div className="dsp-sec-l">Photos</div>
+            <div className="dsp-photos">{photos.map((src, i) => <img key={i} src={src} alt="" />)}</div>
+          </div>
+        )}
+
+        {!isUnclassified && job.damageDiagramImage && (
+          <div>
+            <div className="dsp-sec-l">Damage diagram</div>
+            <img className="dsp-diagram" src={job.damageDiagramImage} alt="Damage diagram" />
+          </div>
+        )}
+
+        {!isUnclassified && (job.parts || []).length > 0 && (
+          <div>
+            <div className="dsp-sec-l">Parts on the invoice</div>
+            <div className="dsp-parts">
+              {job.parts.map((p, i) => <div key={p.id || i}>{p.description || "Unnamed part"}{p.qty > 1 ? ` × ${p.qty}` : ""}</div>)}
+            </div>
           </div>
         )}
 
@@ -17446,7 +17491,7 @@ function DispatchDetailModal({ row, info, color, ticketNo, now, session, team, a
             )}
             {!isUnclassified && canFinishDirect && !inQc && (
               <button type="button" disabled={saving} onClick={() => onFinishDirect(row)}>
-                Mark finished without QC
+                Mark done — office does the final check
                 <CheckCircle2 />
               </button>
             )}
@@ -17461,7 +17506,10 @@ function DispatchDetailModal({ row, info, color, ticketNo, now, session, team, a
   );
 }
 
-function DispatchBoard({ team, session, fill = false }) {
+// eodOnly: mounted on a manager's phone/PC just to show the 6:45pm end-of-day checklist
+// (never on the Dispatch TV): same data and same writes, no board, no sounds.
+function DispatchBoard({ team, session, fill = false, eodOnly = false, onEodDone }) {
+  const eodOnlyRef = useRef(eodOnly);
   const [jobs, setJobs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [selectedRowKey, setSelectedRowKey] = useState(null);
@@ -17492,7 +17540,6 @@ function DispatchBoard({ team, session, fill = false }) {
   useEffect(() => () => clearTimeout(toastTimerRef.current), []);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [showAlertsDetail, setShowAlertsDetail] = useState(false);
-  const [sortOrder, setSortOrder] = useState("oldest"); // "oldest" | "newest" | "priority"
   const [showEndOfDayReminder, setShowEndOfDayReminder] = useState(false);
   const [savedColors, setSavedColors] = useState({});
   const [colorDraft, setColorDraft] = useState(null); // non-null while Mr.CAP's colour pop-up is open (live preview)
@@ -17517,35 +17564,14 @@ function DispatchBoard({ team, session, fill = false }) {
   const suppressRefreshUntilRef = useRef(0);
   const markLocalWrite = () => { suppressRefreshUntilRef.current = Date.now() + 4000; };
 
-  // Fires the end-of-day checklist once at 6:45pm local time, then stays
-  // dismissed for the rest of that calendar day (localStorage-tracked
-  // by date string, not just in-memory, so a refresh mid-alarm doesn't
-  // bring it back) — but resets automatically the next day.
-  useEffect(() => {
-    // ?testEOD=1 in the URL forces it to show immediately, ignoring the
-    // time and the dismissed-today flag — for testing on demand rather
-    // than waiting for the clock. Doesn't affect the real 6:45 trigger.
-    if (new URLSearchParams(window.location.search).get("testEOD") === "1") {
-      setShowEndOfDayReminder(true);
-      return;
-    }
-    const check = () => {
-      const now = new Date();
-      if (now.getDay() === 0) return; // shop's closed Sundays — no EOD checklist to run
-      const todayKey = localDateKey(now);
-      const alreadyDismissed = window.localStorage?.getItem("mrcap_eod_reminder_dismissed") === todayKey;
-      if (!alreadyDismissed && now.getHours() === 18 && now.getMinutes() === 45) {
-        setShowEndOfDayReminder(true);
-      }
-    };
-    check();
-    const t = setInterval(check, 15000);
-    return () => clearInterval(t);
-  }, []);
+  // The end-of-day checklist is NOT shown on the Dispatch TV any more: managers get it on
+  // their own phone/PC (see ManagerEndOfDay), which mounts this board with eodOnly.
+  useEffect(() => { if (eodOnly) setShowEndOfDayReminder(true); }, [eodOnly]);
   const dismissEndOfDayReminder = () => {
     const todayKey = localDateKey();
     try { window.localStorage?.setItem("mrcap_eod_reminder_dismissed", todayKey); } catch { /* ignore */ }
     setShowEndOfDayReminder(false);
+    if (onEodDone) onEodDone();
   };
 
   // Forces a re-render every 30s purely so elapsed-time labels ("23m")
@@ -17696,7 +17722,7 @@ function DispatchBoard({ team, session, fill = false }) {
     });
     setLoading(false);
     if (!stale) firstLoadRef.current = false;
-    if (first) return;
+    if (first || eodOnlyRef.current) return;
     if (stateChanged) setNowTick(now);
     if (newCars.length) {
       sounds.add("newcar");
@@ -17771,7 +17797,7 @@ function DispatchBoard({ team, session, fill = false }) {
     const { job, categoryKey } = row;
     const localCurrent = job.assignedTeam[categoryKey] || [];
     const isRemoving = localCurrent.includes(memberId);
-    if (!isRemoving && localCurrent.length >= DISPATCH_MAX_ASSIGNEES) return; // cap reached — no-op
+    if (!isRemoving && localCurrent.length >= DISPATCH_MAX_ASSIGNEES) return false; // cap reached — no-op
     const optimisticList = isRemoving ? localCurrent.filter((id) => id !== memberId) : [...localCurrent, memberId];
     const optimisticAssignedTeam = { ...job.assignedTeam, [categoryKey]: optimisticList };
     const previousAssignedTeam = job.assignedTeam; // kept so we can revert cleanly if the save fails
@@ -17798,9 +17824,10 @@ function DispatchBoard({ team, session, fill = false }) {
       // fresh-value cap no-op above) rather than letting it silently snap
       // back on the next 6s poll.
       setJobs((prev) => prev.map((j) => (j.id === job.id ? { ...j, assignedTeam: previousAssignedTeam } : j)));
-      return;
+      return false;
     }
     applyLocal(job.id, { assignedTeam: patch.assigned_team });
+    return true;
   };
 
   // Start / "Not started yet". Stores the actual start timestamp (not
@@ -18014,7 +18041,7 @@ function DispatchBoard({ team, session, fill = false }) {
   // "no update" warning on their own car. Written as their own history
   // entry type ("progress_update") so the Live Updates admin board can
   // pull just these out.
-  const canWriteUpdate = ["ahmed", "noel", "reagen"].includes(session.id) || ["ahmed", "noel", "reagen"].includes((session.name || "").toLowerCase());
+  const canWriteUpdate = isManager(session) || session.role === "admin";
   // Same 30s dupe gate as the JobDetail Admin Update box — stops a
   // double-tap on the same preset (e.g. "Started work" twice) from
   // logging twice, checked against the freshly-fetched history so it
@@ -18111,14 +18138,7 @@ function DispatchBoard({ team, session, fill = false }) {
     }
   }
 
-  if (sortOrder === "newest") {
-    allRows.reverse();
-  } else if (sortOrder === "priority") {
-    // Stable sort: highest priority first, oldest-within-same-priority
-    // first (allRows already arrives oldest-first from the fetch, and
-    // Array.prototype.sort is stable in every browser this runs on).
-    allRows.sort((a, b) => (PRIORITY_RANK[b.job.priority] ?? -1) - (PRIORITY_RANK[a.job.priority] ?? -1));
-  }
+  // Fixed order: oldest first (allRows already arrives oldest-first from the fetch).
 
   const rowsByKey = {};
   const views = []; // every classified row with its derived state
@@ -18186,7 +18206,7 @@ function DispatchBoard({ team, session, fill = false }) {
   // Technicians with no active row at all: shown green ("free") so the leads
   // see at a glance who can take the next car.
   const freeTeam = team
-    .filter((m) => !["admin", "intake", "accountant"].includes(m.role) && !isSmartechPortal(m) && !workload[m.id])
+    .filter((m) => !isDisabled(m) && !["admin", "intake", "accountant"].includes(m.role) && !isSmartechPortal(m) && !workload[m.id])
     .sort((a, b) => a.name.localeCompare(b.name));
   // Header counts = the office board's lanes, one number per CAR (not per service row):
   // waiting = stage 0-1, working = stage 2-3, ready = stage 4; on hold, collected and
@@ -18215,7 +18235,7 @@ function DispatchBoard({ team, session, fill = false }) {
     let timerLabel = "";
     let timerText;
     let timerMuted = false;
-    if (info.state === "qc" || info.state === "qclate") { timerLabel = "WAITING"; timerText = dispatchElapsed(info.qcAt, nowTick); }
+    if (info.state === "qc" || info.state === "qclate") { timerLabel = "IN QC"; timerText = dispatchElapsed(info.qcAt, nowTick); }
     else if (info.startedAt) {
       if (info.state === "stale") { timerLabel = "LAST UPDATE"; timerText = dispatchElapsed(info.lastUpdateAt, nowTick); }
       else timerText = dispatchElapsed(info.startedAt, nowTick);
@@ -18278,6 +18298,18 @@ function DispatchBoard({ team, session, fill = false }) {
         : (selectedRow.role === "detailing" ? detailingViews : otherViews).findIndex((v) => v.key === selectedRowKey))) + 1
     : null;
 
+  if (eodOnly) {
+    return showEndOfDayReminder && !loading ? (
+      <DispatchEndOfDayChecklist
+        views={views}
+        session={session}
+        unclassifiedCount={unclassifiedRows.length}
+        onAction={runEndOfDayAction}
+        onDismiss={dismissEndOfDayReminder}
+      />
+    ) : null;
+  }
+
   return (
     <div className={`mrcap-view dsp-root dsp-u${fill ? " dsp-fill" : ""}`} onClickCapture={unlockDispatchAudio}>
       <style>{DISPATCH_CSS}</style>
@@ -18299,7 +18331,7 @@ function DispatchBoard({ team, session, fill = false }) {
         </header>
 
         <div className="dsp-floor">
-          <div className="dsp-floor-lab"><span>On the floor</span><span>cars each</span></div>
+          <div className="dsp-floor-lab"><span>On the floor</span><span>green = free</span></div>
           {busy.length > 0 || freeTeam.length > 0 ? (
             <div className="dsp-pills">
               {busy.map((p) => (
@@ -18327,24 +18359,12 @@ function DispatchBoard({ team, session, fill = false }) {
         </div>
 
         <div className="dsp-legend">
-          <div className="dsp-legend-keys">
-            {[["new", "New"], ["late", "Needs someone"], ["assigned", "Assigned"], ["progress", "In progress"], ["stale", "No update"], ["qc", "QC"]].map(([k, l]) => (
-              <span key={k}><i style={{ background: themeColors[k] }} />{l}</span>
-            ))}
-          </div>
           <div className="dsp-legend-ctl">
             {totalAlerts > 0 && (
               <button type="button" className="dsp-alerts" onClick={() => setShowAlertsDetail((v) => !v)} aria-expanded={showAlertsDetail}>
-                <AlertCircle size={14} /> {totalAlerts} alert{totalAlerts === 1 ? "" : "s"}
+                <AlertCircle size={14} /> {totalAlerts} need{totalAlerts === 1 ? "s" : ""} attention
               </button>
             )}
-            <div className="dsp-sort" role="group" aria-label="Sort">
-              {["oldest", "newest", "priority"].map((opt) => (
-                <button key={opt} type="button" className={sortOrder === opt ? "on" : ""} aria-pressed={sortOrder === opt} onClick={() => setSortOrder(opt)}>
-                  {opt === "priority" ? "Priority first" : opt === "oldest" ? "Oldest first" : "Newest first"}
-                </button>
-              ))}
-            </div>
           </div>
         </div>
         {showAlertsDetail && totalAlerts > 0 && (
@@ -18359,7 +18379,7 @@ function DispatchBoard({ team, session, fill = false }) {
         {unclassifiedRows.length > 0 && (
           <div className="dsp-unclass">
             <div className="dsp-unclass-h">
-              ⚠ {unclassifiedRows.length} job{unclassifiedRows.length === 1 ? "" : "s"} need{unclassifiedRows.length === 1 ? "s" : ""} a service type — tap to classify
+              ⚠ {unclassifiedRows.length} more waiting car{unclassifiedRows.length === 1 ? "" : "s"} with no service picked — tap to pick one
             </div>
             <div className="dsp-unclass-list">
               {unclassifiedRows.map((r) => (
@@ -18454,13 +18474,14 @@ function DispatchBoard({ team, session, fill = false }) {
           session={session}
           team={team}
           assignedIds={selectedRow.job.assignedTeam[selectedRow.categoryKey] || []}
-          staffOptions={staffForRole(team, selectedRow.role)}
+          staffOptions={staffForRole(team, selectedRow.role, selectedRow.job.assignedTeam[selectedRow.categoryKey] || [])}
           moveOptions={SERVICES.filter((s) => s.key !== selectedRow.categoryKey)}
           canWriteUpdate={canWriteUpdate}
           canManageVisibility={canManageVisibility}
           canFinishDirect={canFinishDirect}
           onClose={() => setSelectedRowKey(null)}
           onStart={(row) => toggleStarted(row, true)}
+          onStartWith={async (row, memberId) => { const ok = await toggleTeamAssign(row, memberId); if (!ok) return; return toggleStarted(row, true); }}
           onUnstart={(row) => toggleStarted(row, false)}
           onSendToQc={sendToQc}
           onPassQc={passQc}
@@ -18496,17 +18517,32 @@ function DispatchBoard({ team, session, fill = false }) {
         </div>,
         document.body
       )}
-      {showEndOfDayReminder && !loading && (
-        <DispatchEndOfDayChecklist
-          views={views}
-          session={session}
-          unclassifiedCount={unclassifiedRows.length}
-          onAction={runEndOfDayAction}
-          onDismiss={dismissEndOfDayReminder}
-        />
-      )}
     </div>
   );
+}
+
+// Managers' end-of-day checklist: at 6:45pm (and until 8pm, so a phone that was asleep still
+// gets it) once per day, on the full-dashboard phone/PC — never on the Dispatch TV.
+function ManagerEndOfDay({ session, team }) {
+  const eligible = !!session && (session.role === "admin" || isManager(session)) && isFullDashboardRole(session) && !isSmartechPortal(session) && !isPPFRoomKiosk(session);
+  const [show, setShow] = useState(false);
+  useEffect(() => {
+    if (!eligible) return undefined;
+    if (new URLSearchParams(window.location.search).get("testEOD") === "1") { setShow(true); return undefined; }
+    const check = () => {
+      const now = new Date();
+      if (now.getDay() === 0) return; // closed Sundays
+      let dismissed = false;
+      try { dismissed = window.localStorage?.getItem("mrcap_eod_reminder_dismissed") === localDateKey(now); } catch { /* ignore */ }
+      const mins = now.getHours() * 60 + now.getMinutes();
+      if (!dismissed && mins >= 18 * 60 + 45 && mins < 20 * 60) setShow(true);
+    };
+    check();
+    const t = setInterval(check, 15000);
+    return () => clearInterval(t);
+  }, [eligible]);
+  if (!eligible || !show) return null;
+  return <DispatchBoard team={team} session={session} eodOnly onEodDone={() => setShow(false)} />;
 }
 
 /* ---------------- Live Updates (admin) ----------------
@@ -19070,7 +19106,7 @@ function ppfSkippedSet(job) {
   const z = (job.ppfProgress && job.ppfProgress.zones) || {};
   return new Set(Object.keys(z).filter((k) => z[k] && z[k].skipped));
 }
-const PPF_STATE_LABEL = { waiting_scope: "Waiting for Ahmed", not_started: "Not started", in_progress: "In progress", ready: "All done", with_ahmed: "With Ahmed" };
+const PPF_STATE_LABEL = { waiting_scope: "Waiting for the office", not_started: "Not started", in_progress: "In progress", ready: "All done", with_ahmed: "With the office" };
 function ppfKioskStatus(job) {
   if (!job.ppfScope) return "waiting_scope";
   if (job.serviceDone && job.serviceDone.ppf) return "with_ahmed";
@@ -19516,7 +19552,7 @@ function PPFOfficeView({ job, team }) {
     return (
       <section style={{ ...cardStyle, marginBottom: 16 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}><ShieldCheck size={16} color={COLORS.muted} /><div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 15, color: COLORS.ink }}>PPF Room</div></div>
-        <div style={{ fontSize: 12.5, color: COLORS.muted }}>Scope not set yet — waiting on Ahmed.</div>
+        <div style={{ fontSize: 12.5, color: COLORS.muted }}>Scope not set yet — waiting on the office.</div>
       </section>
     );
   }
@@ -19534,7 +19570,7 @@ function PPFOfficeView({ job, team }) {
   const review = pr.review || null;
   // Credit goes to the installers the tablet says worked on the car (the crew
   // picker); a car from before the picker existed still lists the whole team.
-  const ppfTeam = (team || []).filter((m) => m.role === "ppf" && m.dashboardMode !== "ppfroom" && (!Array.isArray(pr.crew) || pr.crew.includes(m.id)));
+  const ppfTeam = (team || []).filter((m) => m.role === "ppf" && (!isDisabled(m) || (Array.isArray(pr.crew) && pr.crew.includes(m.id))) && m.dashboardMode !== "ppfroom" && (!Array.isArray(pr.crew) || pr.crew.includes(m.id)));
   const sentBack = pr.reopened && !pr.finishedAt ? pr.reopened : null;
   const log = (pr.log || []).slice().reverse().slice(0, 20);
   return (
@@ -19604,7 +19640,7 @@ function PPFOfficeView({ job, team }) {
             {log.map((a, i) => (
               <li key={i} style={{ display: "flex", gap: 8, fontSize: 12, borderBottom: `1px solid ${COLORS.line}`, paddingBottom: 4 }}>
                 <span style={{ color: a.action === "undone" ? COLORS.dangerText : COLORS.successText, fontWeight: 600 }}>
-                  {a.key === "job" ? (a.action === "started" ? "▶ Job started" : a.action === "reopened" ? "↩ Sent back to PPF Room" : "✓ Sent to Ahmed") : `${a.action === "done" ? "✓" : a.action === "skipped" ? "⊘" : "↶"} ${zoneName(a.key, job.bodyType)}`}
+                  {a.key === "job" ? (a.action === "started" ? "▶ Job started" : a.action === "reopened" ? "↩ Sent back to PPF Room" : "✓ Sent to the office") : `${a.action === "done" ? "✓" : a.action === "skipped" ? "⊘" : "↶"} ${zoneName(a.key, job.bodyType)}`}
                 </span>
                 <span style={{ marginLeft: "auto", color: COLORS.muted, fontFamily: MONO_FONT, fontSize: 11 }}>{fmtTime(a.at)}</span>
               </li>
@@ -19850,10 +19886,11 @@ async function ppfWriteOps(jobId, ops) {
 const ppfWriteNow = ppfWriteOps;
 
 function ppfPushTargets(team) {
-  const list = team || [];
-  let t = list.filter((m) => m.id === "ahmed" || /^ahmed\b/i.test(m.name || ""));
-  if (!t.length) t = list.filter((m) => m.role === "intake");
-  return t.map((m) => m.id);
+  // The office (intake) checks finished PPF — not the floor leads on the TV.
+  // No intake at all → fall back to managers so it never goes nowhere.
+  const live = (team || []).filter((m) => !isDisabled(m));
+  const intake = live.filter((m) => m.role === "intake");
+  return (intake.length ? intake : live.filter((m) => isManager(m))).map((m) => m.id);
 }
 function ppfPushFinished(p) {
   if (!p || !p.targets || !p.targets.length) return; // never blast every device
@@ -19944,7 +19981,7 @@ function PPFSyncBadge() {
   }[state];
   const offlineNow = !online || s.offline;
   const icon = state === "saved" ? <CheckCircle2 size={28} /> : state === "waiting" ? (offlineNow ? <CloudOff size={28} /> : <Cloud size={28} />) : <AlertCircle size={28} />;
-  const label = state === "saved" ? "Saved" : state === "waiting" ? (offlineNow ? `No wifi · ${s.pending} waiting` : `Saving… ${s.pending}`) : state === "auth" ? "Login needed" : "NOT SAVED · tell Ahmed";
+  const label = state === "saved" ? "Saved" : state === "waiting" ? (offlineNow ? `No wifi · ${s.pending} waiting` : `Saving… ${s.pending}`) : state === "auth" ? "Login needed" : "NOT SAVED · tell the office";
   return (
     <div data-testid="ppf-sync" data-state={state} data-pending={s.pending} role="status" style={{ display: "flex", alignItems: "center", gap: 10, minHeight: 48, padding: "4px 16px", borderRadius: 999, background: palette.bg, border: `2px solid ${palette.bd}`, color: palette.fg, fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 18, whiteSpace: "nowrap" }}>
       {icon}<span>{label}</span>
@@ -19978,7 +20015,7 @@ function PPFAuthLostScreen({ session, onLogout }) {
     <div className="ppfr-kiosk" data-testid="ppf-auth-lost" style={{ position: "fixed", inset: 0, zIndex: 500, background: "rgba(6,6,5,.97)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
       <div style={{ textAlign: "center", maxWidth: 420, width: "100%", display: "flex", flexDirection: "column", alignItems: "center", gap: 14 }}>
         <Lock size={56} color={COLORS.goldBright} />
-        <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 30, color: COLORS.ink }}>Ask Ahmed to log in</div>
+        <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 30, color: COLORS.ink }}>Ask the office to log in</div>
         <div style={{ fontSize: 18, color: COLORS.successText }}>{s.pending > 0 ? `Your taps are safe (${s.pending} waiting).` : "Nothing is lost."}</div>
         <div style={{ display: "flex", gap: 14, margin: "6px 0" }}>
           {[0, 1, 2, 3].map((i) => <span key={i} style={{ width: 20, height: 20, borderRadius: "50%", background: i < pin.length ? COLORS.goldBright : COLORS.line }} />)}
@@ -20091,7 +20128,7 @@ function PPFRoomKiosk({ session, onLogout }) {
   const groups = [
     { key: "active", title: null, rows: sorted.filter((j) => rank(j) === 0) },
     { key: "noscope", title: "No scope yet", rows: sorted.filter((j) => rank(j) === 1) },
-    { key: "ahmed", title: "Waiting for Ahmed", rows: sorted.filter((j) => rank(j) === 2) },
+    { key: "ahmed", title: "Waiting for the office", rows: sorted.filter((j) => rank(j) === 2) },
   ].filter((g) => g.rows.length);
 
   return (
@@ -20168,7 +20205,7 @@ function PPFRoomCarCard({ job, onOpen }) {
           <span>{[job.model, job.color].filter(Boolean).join(" · ")}</span>
         </div>
       </div>
-      {sentBack && <div style={{ background: COLORS.red, color: "#fff0ec", borderRadius: 10, padding: "6px 10px", fontWeight: 700, fontSize: 15 }}>↩ SENT BACK BY {String(sentBack.by || "AHMED").toUpperCase()}</div>}
+      {sentBack && <div style={{ background: COLORS.red, color: "#fff0ec", borderRadius: 10, padding: "6px 10px", fontWeight: 700, fontSize: 15 }}>↩ SENT BACK BY {String(sentBack.by || "THE OFFICE").toUpperCase()}</div>}
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
         <span style={{ display: "flex", alignItems: "center", gap: 8, fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 16, textTransform: "uppercase", letterSpacing: 0.5, color: ringColor }}>
           {StatusIcon && <StatusIcon size={24} />}{PPF_KIOSK_LABEL[status]}
@@ -20180,7 +20217,7 @@ function PPFRoomCarCard({ job, onOpen }) {
     </button>
   );
 }
-const PPF_KIOSK_LABEL = { waiting_scope: "No scope yet", not_started: "Not started", in_progress: "In progress", ready: "All done", with_ahmed: "Waiting for Ahmed" };
+const PPF_KIOSK_LABEL = { waiting_scope: "No scope yet", not_started: "Not started", in_progress: "In progress", ready: "All done", with_ahmed: "Waiting for the office" };
 
 const PPF_CREW_COLORS = ["#7A4F9E", "#3F7A54", "#B37A2E", "#3C5A78", "#A8402F"];
 function PPFBackButton({ onBack }) {
@@ -20253,7 +20290,7 @@ function PPFRoomCarScreen({ jobId, session, team, onBack }) {
   const note = job.ppfScope && job.ppfScope.note;
   const sentBack = pr.reopened && !pr.finishedAt ? pr.reopened : null;
   const finishPending = sync.pending > 0 && ppfPendingOps(jobId).some((o) => o.t === "finish");
-  const crewCands = (team || []).filter((m) => m.role === "ppf" && m.dashboardMode !== "ppfroom" && m.id !== session.id);
+  const crewCands = (team || []).filter((m) => m.role === "ppf" && !isDisabled(m) && m.dashboardMode !== "ppfroom" && m.id !== session.id);
   const crewIds = Array.isArray(pr.crew) ? pr.crew.filter((id) => crewCands.some((m) => m.id === id)) : crewCands.map((m) => m.id); // default: everyone
   const pulseKeys = scopeChange ? scopeChange.newKeys : null;
 
@@ -20332,7 +20369,7 @@ function PPFRoomCarScreen({ jobId, session, team, onBack }) {
         <div data-testid="ppf-note" style={{ ...bannerBase, background: "rgba(201,162,39,.16)", border: `3px solid ${COLORS.gold}` }}>
           <StickyNote size={44} color={COLORS.goldBright} style={{ flexShrink: 0 }} />
           <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 14, fontWeight: 700, letterSpacing: 1, color: COLORS.gold }}>NOTE FROM AHMED</div>
+            <div style={{ fontSize: 14, fontWeight: 700, letterSpacing: 1, color: COLORS.gold }}>NOTE FROM THE OFFICE</div>
             <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 26, color: COLORS.goldBright, lineHeight: 1.25, overflowWrap: "anywhere" }}>{note}</div>
           </div>
         </div>
@@ -20340,7 +20377,7 @@ function PPFRoomCarScreen({ jobId, session, team, onBack }) {
       {scopeChange && (
         <div data-testid="ppf-scope-changed" style={{ ...bannerBase, background: "rgba(232,195,74,.22)", border: `3px solid ${COLORS.goldBright}`, animation: "ppfrBlink 1.4s ease-in-out infinite" }}>
           <AlertCircle size={44} color={COLORS.goldBright} style={{ flexShrink: 0 }} />
-          <div style={{ flex: 1, fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 24, color: COLORS.goldBright }}>AHMED CHANGED THE PANELS{pulseKeys && pulseKeys.length ? " - new ones are flashing" : ""}</div>
+          <div style={{ flex: 1, fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 24, color: COLORS.goldBright }}>THE OFFICE CHANGED THE PANELS{pulseKeys && pulseKeys.length ? " - new ones are flashing" : ""}</div>
           <button onClick={() => setDismissedAt(Date.now())} className="mrcap-press" style={{ minHeight: 60, padding: "0 32px", borderRadius: 14, border: "none", background: COLORS.gold, color: COLORS.darkText, fontWeight: 700, fontSize: 20, cursor: "pointer" }}>OK</button>
         </div>
       )}
@@ -20348,7 +20385,7 @@ function PPFRoomCarScreen({ jobId, session, team, onBack }) {
         <div data-testid="ppf-sent-back" style={{ ...bannerBase, background: "rgba(168,64,47,.25)", border: `3px solid ${COLORS.red}` }}>
           <RotateCcw size={44} color={COLORS.dangerText} style={{ flexShrink: 0 }} />
           <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 14, fontWeight: 700, letterSpacing: 1, color: COLORS.dangerText }}>SENT BACK BY {String(sentBack.by || "AHMED").toUpperCase()}</div>
+            <div style={{ fontSize: 14, fontWeight: 700, letterSpacing: 1, color: COLORS.dangerText }}>SENT BACK BY {String(sentBack.by || "THE OFFICE").toUpperCase()}</div>
             {sentBack.reason && <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 24, color: COLORS.ink, overflowWrap: "anywhere" }}>{sentBack.reason}</div>}
           </div>
         </div>
@@ -20357,8 +20394,8 @@ function PPFRoomCarScreen({ jobId, session, team, onBack }) {
         <div data-testid="ppf-finished" style={{ ...bannerBase, background: "rgba(74,100,120,.28)", border: `3px solid ${COLORS.blue}` }}>
           <Hourglass size={48} color={COLORS.blueText} style={{ flexShrink: 0 }} />
           <div>
-            <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 28, color: COLORS.blueText }}>{finishPending ? "SAVED - WILL SEND TO AHMED" : "WAITING FOR AHMED"}</div>
-            <div style={{ fontSize: 16, color: COLORS.muted }}>{finishPending ? "It goes when the wifi is back." : "He is checking this car. You can go back to the cars."}</div>
+            <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 28, color: COLORS.blueText }}>{finishPending ? "SAVED - WILL SEND TO THE OFFICE" : "WAITING FOR THE OFFICE"}</div>
+            <div style={{ fontSize: 16, color: COLORS.muted }}>{finishPending ? "It goes when the wifi is back." : "They are checking this car. You can go back to the cars."}</div>
           </div>
         </div>
       )}
@@ -20452,7 +20489,7 @@ function PPFRoomCarScreen({ jobId, session, team, onBack }) {
         <PPFSheetOverlay>
           <ShieldCheck size={56} color={COLORS.green} />
           <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 30, color: COLORS.ink }}>All done?</div>
-          <div style={{ fontSize: 18, color: COLORS.muted }}>Send to Ahmed for checking</div>
+          <div style={{ fontSize: 18, color: COLORS.muted }}>Send to the office for checking</div>
           <div style={{ display: "flex", gap: 10, width: "100%" }}>
             <button onClick={closeSheet} className="mrcap-press" style={ppfSheetBtn(COLORS.panel2, COLORS.ink, `2px solid ${COLORS.line}`)}>Not yet</button>
             <button onClick={confirmFinish} className="mrcap-press" style={ppfSheetBtn(COLORS.green, "#06210f")}>Yes</button>
@@ -20462,8 +20499,8 @@ function PPFRoomCarScreen({ jobId, session, team, onBack }) {
       {sheet && sheet.type === "success" && (
         <PPFSheetOverlay>
           {finishPending ? <CloudOff size={72} color="#F2A84B" /> : <CheckCircle2 size={72} color={COLORS.green} />}
-          <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 30, color: COLORS.ink }}>{finishPending ? "Saved here" : "Sent to Ahmed"}</div>
-          <div style={{ fontSize: 18, color: COLORS.muted }}>{finishPending ? "It goes to Ahmed when the wifi is back." : "Ahmed checks next"}</div>
+          <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 30, color: COLORS.ink }}>{finishPending ? "Saved here" : "Sent to the office"}</div>
+          <div style={{ fontSize: 18, color: COLORS.muted }}>{finishPending ? "It goes to the office when the wifi is back." : "The office checks next"}</div>
           <button onClick={onBack} className="mrcap-press" style={{ ...primaryBtnStyle, width: "100%", minHeight: 72, fontSize: 22 }}>Back to cars</button>
         </PPFSheetOverlay>
       )}
@@ -20494,8 +20531,7 @@ function PPFSheetOverlay({ children, onClose }) {
    Reachable directly at /dispatch — bypasses the normal staff-PIN login
    entirely. Regular staff just tap their name and go straight in, no
    PIN, fast for a shared tablet passed between people all day. QC
-   approvers (Noel, Reagen, Ahmed) and admins — by id, see the
-   KIOSK_PIN_IDS list in `pick` below — get an extra PIN step using
+   approvers (managers, the office) and admins — see needsPin — get an extra PIN step using
    their real, existing PIN — same credential as the full app, not a
    new shared code — which unlocks QC actions and (for the subset who
    also pass canManageDispatchVisibility) the board-visibility controls
@@ -20515,9 +20551,31 @@ export function DispatchKiosk() {
   const [pin, setPin] = useState("");
   const [error, setError] = useState("");
   const [locked, setLocked] = useState(false);
-  const [showMorningReminder, setShowMorningReminder] = useState(() => shouldShowMorningReminder("mrcap_kiosk"));
   // TV / tablet board: keep the screen awake (re-acquired when the tab wakes).
   useScreenWakeLock();
+
+  // New roster in: show it, keep the signed-in person's role/permissions current,
+  // and sign them out if their access has been removed (or they're gone).
+  const kioskSessionRef = useRef(session);
+  kioskSessionRef.current = session;
+  const applyRoster = (roster, fromServer) => {
+    setTeam(roster);
+    const cur = kioskSessionRef.current;
+    if (!cur) return;
+    const me = roster.find((m) => m.id === cur.id);
+    if (fromServer && (!me || isDisabled(me))) {
+      setSession(null); setPicked(null); setCurrentActor(null);
+      try { window.localStorage.removeItem("mrcap_kiosk_session"); } catch { /* ignore */ }
+      return;
+    }
+    if (!me) return;
+    const perms = me.permissions || {};
+    if (me.role !== cur.role || JSON.stringify(perms) !== JSON.stringify(cur.permissions || {})) {
+      const next = { ...cur, role: me.role, permissions: perms };
+      setSession(next);
+      try { setItemWithRoom("mrcap_kiosk_session", JSON.stringify(next)); } catch { /* ignore */ }
+    }
+  };
 
   useEffect(() => {
     (async () => {
@@ -20526,23 +20584,24 @@ export function DispatchKiosk() {
       // instead of the hardcoded defaults (which is also what QC-state
       // matching by category key relies on lining up).
       const [t] = await Promise.all([loadTeam(), loadDynamicServicesAndRoles()]);
-      setTeam(t);
+      applyRoster(t, t !== DEFAULT_TEAM);
       setReady(true);
     })();
-    // This tablet stays open all day — pick up anyone added since it loaded
-    // whenever the screen wakes, instead of only after a manual reload.
-    const onVisible = async () => {
-      if (document.visibilityState !== "visible") return;
+    // This tablet stays open all day — pick up anyone added or removed since it
+    // loaded: every minute, and whenever the screen wakes.
+    const refresh = async () => {
       const fresh = await refreshTeam();
-      if (fresh) setTeam(fresh);
+      if (fresh) applyRoster(fresh, true);
     };
+    const onVisible = () => { if (document.visibilityState === "visible") refresh(); };
     document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
+    const iv = setInterval(refresh, 60000);
+    return () => { document.removeEventListener("visibilitychange", onVisible); clearInterval(iv); };
+    // eslint-disable-next-line
   }, []);
 
   // Auto-logout around 9pm (shop closes at 7) — checked on mount and
-  // every 5 minutes after. Whoever logs in next on this tablet sees the
-  // morning reminder banner until they dismiss it.
+  // every 5 minutes after.
   useEffect(() => {
     const check = () => {
       checkAutoLogout("mrcap_kiosk", !!session, () => {
@@ -20556,11 +20615,11 @@ export function DispatchKiosk() {
   }, [session]);
 
   const loginAs = (member, token) => {
-    const next = { id: member.id, name: member.name, role: member.role, token: token || null };
+    const perms = member.permissions || (team.find((m) => m.id === member.id) || {}).permissions || {};
+    const next = { id: member.id, name: member.name, role: member.role, token: token || null, permissions: perms };
     setSession(next);
     setCurrentActor(next);
     setItemWithRoom("mrcap_kiosk_session", JSON.stringify(next));
-    if (shouldShowMorningReminder("mrcap_kiosk")) setShowMorningReminder(true);
     if (getOfflineQueue().length) flushOfflineQueue();
   };
 
@@ -20580,12 +20639,9 @@ export function DispatchKiosk() {
   }, []);
 
   const pick = (member) => {
-    // QC approvers and admins by id — a name can be renamed (e.g. "Lani"
-    // vs. "laani") but the id is stable. Anyone whose role is "admin"
-    // also needs the PIN, even if their id isn't in the fixed list.
-    const KIOSK_PIN_IDS = ["noel", "reagen", "ahmed", "laani", "suhail", "owner"];
-    const needsPin = KIOSK_PIN_IDS.includes(member.id) || member.role === "admin";
-    // Gate on the id/role list alone now, not member.pin's presence
+    // Managers, the office and admins need the PIN (see needsPin); everyone
+    // else just taps their name.
+    // Gate on role/permissions alone now, not member.pin's presence
     // — that field is never fetched anymore (verify-pin checks it
     // server-side instead), so it would always be falsy here.
     const askPin = () => {
@@ -20594,7 +20650,7 @@ export function DispatchKiosk() {
       setError("");
       setLocked(false);
     };
-    if (needsPin) { askPin(); return; }
+    if (needsPin(member)) { askPin(); return; }
     // No PIN on the tablet for everyone else — same as always — but the
     // server still hands out the (dispatch-board-only) pass for it.
     (async () => {
@@ -20614,6 +20670,9 @@ export function DispatchKiosk() {
       const result = await verifyPin(picked.id, pin);
       if (result.ok) {
         loginAs(result.member, result.token);
+      } else if (result.disabled) {
+        setError(DISABLED_LOGIN_TEXT);
+        setTimeout(() => setPin(""), 260);
       } else if (result.locked) {
         setLocked(true);
         setError("Locked — see admin");
@@ -20650,7 +20709,6 @@ export function DispatchKiosk() {
             Switch user
           </button>
         </div>
-        {showMorningReminder && <MorningReminderBanner onDismiss={() => { setShowMorningReminder(false); dismissMorningReminder("mrcap_kiosk"); }} />}
         <AnnouncementBanner session={session} />
         <LiveUpdateBroadcaster />
         <DispatchBoard team={team} session={session} fill />
@@ -20703,7 +20761,7 @@ export function DispatchKiosk() {
             non-admins, which would otherwise let anyone standing at this
             tablet open the full shop-wide board as them, defeating the
             point of their locked-down portal entirely. */}
-        {team.filter((m) => !isSmartechPortal(m)).map((m) => (
+        {team.filter((m) => !isSmartechPortal(m) && !isDisabled(m)).map((m) => (
           <button
             key={m.id}
             onClick={() => pick(m)}

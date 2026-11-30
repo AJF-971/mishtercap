@@ -1,6 +1,6 @@
 import React, { Suspense, lazy } from "react";
 import ReactDOM from "react-dom/client";
-import { startUpdateWatcher, UpdateBanner } from "./UpdateManager.jsx";
+import { startUpdateWatcher } from "./UpdateManager.jsx";
 
 // Each surface is its own chunk and is fetched only when it is used: a
 // customer opening a job card or quotation link downloads the small public
@@ -40,6 +40,5 @@ ReactDOM.createRoot(document.getElementById("root")).render(
     <Suspense fallback={fallback}>
       {isPublicLink ? <PublicLinkRouter /> : isDispatchKiosk ? <DispatchKiosk /> : <GarageApp />}
     </Suspense>
-    {!isPublicLink && <UpdateBanner />}
   </React.StrictMode>
 );

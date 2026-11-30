@@ -18,9 +18,11 @@ import { registerSW } from "virtual:pwa-register";
       fetches /version.json (no-store, never precached) and compares its
       build id with the one baked into the running bundle,
    4. kiosk sessions reload silently once it is safe (offline queue empty,
-      nobody touching the screen); everyone else gets a small gold banner
-      and one tap reloads. Nothing ever auto-reloads a staff session, so a
-      form in progress is never lost.
+      nobody touching the screen). Staff sessions reload silently too, but
+      only when nothing can be lost: offline queue empty, on the main
+      board/list with no dialog or field in use, and either no input for 60s
+      or the tab just came back after being hidden for 5+ minutes. There is
+      no "tap to update" pill any more.
 --------------------------------------------------------------------------- */
 
 // Baked in by vite.config.js (`define`). "dev" under `vite dev` / tests that
@@ -34,15 +36,17 @@ const KIOSK_POLL_MS = 10 * 1000;
 const KIOSK_IDLE_MS = 20 * 1000; // nobody touched the screen for this long
 const KIOSK_BUSY_IDLE_MS = 3 * 60 * 1000; // a car / form is open: wait for a longer pause
 const KIOSK_QUEUE_PATIENCE_MS = 2 * 60 * 60 * 1000; // see canReloadNow()
+const STAFF_IDLE_MS = 60 * 1000; // staff: no input for this long
+const STAFF_HIDDEN_MS = 5 * 60 * 1000; // staff: tab was hidden at least this long
 const RELOAD_GUARD_KEY = "mrcap_update_reload_at";
 const OFFLINE_QUEUE_KEY = "mrcap_offline_queue"; // same key GarageApp.jsx writes
 
 /* ----- tiny external store (works outside React too) ----- */
-let state = { ready: false, reason: null, kiosk: false, busy: false };
+let state = { ready: false, reason: null, kiosk: false, busy: false, staffBusy: false };
 const listeners = new Set();
 const setState = (patch) => {
   const next = { ...state, ...patch };
-  if (next.ready === state.ready && next.reason === state.reason && next.kiosk === state.kiosk && next.busy === state.busy) return;
+  if (next.ready === state.ready && next.reason === state.reason && next.kiosk === state.kiosk && next.busy === state.busy && next.staffBusy === state.staffBusy) return;
   state = next;
   listeners.forEach((l) => { try { l(); } catch { /* ignore */ } });
 };
@@ -56,6 +60,9 @@ export function setKioskMode(on) { setState({ kiosk: !!on }); }
 // Kiosk screens call this while something is open that shouldn't be yanked
 // away (e.g. a PPF car screen with taps being recorded).
 export function setKioskBusy(on) { setState({ busy: !!on }); }
+// The staff app calls this while anything but the main board/list is showing
+// (a job, a form, Team…): a silent reload must never land on top of that.
+export function setStaffBusy(on) { setState({ staffBusy: !!on }); }
 
 /* ----- interaction tracking (for "is anyone using the screen right now") ----- */
 let lastTouchAt = Date.now();
@@ -82,6 +89,24 @@ function canReloadNow() {
   if (idleFor < KIOSK_IDLE_MS) return false;
   if (state.busy && idleFor < KIOSK_BUSY_IDLE_MS) return false;
   return true;
+}
+
+// Staff sessions: is it safe to reload right now? Never with unsent offline
+// writes, never off the main list, never over a dialog or a field in use.
+function staffSafeNow() {
+  if (readQueueLength() > 0) return false;
+  if (state.staffBusy || state.busy) return false;
+  try {
+    if (document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')) return false;
+    const a = document.activeElement;
+    if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT" || a.isContentEditable)) return false;
+  } catch { /* ignore */ }
+  return true;
+}
+function maybeStaffReload(afterLongHidden) {
+  if (!state.ready || state.kiosk || isDispatchPath() || recentlyReloaded()) return;
+  if (!staffSafeNow()) return;
+  if (afterLongHidden || Date.now() - lastTouchAt >= STAFF_IDLE_MS) applyUpdate();
 }
 
 /* ----- applying an update ----- */
@@ -153,18 +178,27 @@ export function startUpdateWatcher() {
     });
   } catch { /* no service worker support (old WebView) */ }
 
-  const onWake = () => { if (document.visibilityState === "visible") checkForUpdate(); };
+  let hiddenAt = 0;
+  const onWake = () => {
+    if (document.visibilityState === "hidden") { hiddenAt = Date.now(); return; }
+    if (document.visibilityState !== "visible") return;
+    const longHidden = hiddenAt > 0 && Date.now() - hiddenAt >= STAFF_HIDDEN_MS;
+    hiddenAt = 0;
+    Promise.resolve(checkForUpdate(longHidden)).then(() => { if (longHidden) maybeStaffReload(true); });
+  };
   document.addEventListener("visibilitychange", onWake);
   window.addEventListener("focus", onWake);
   window.addEventListener("online", () => checkForUpdate());
   setInterval(() => checkForUpdate(true), CHECK_EVERY_MS);
   setTimeout(() => checkForUpdate(true), 3000);
 
-  // Kiosk auto-reload loop. Normal staff sessions never reload by themselves.
+  // Auto-reload loop: kiosks when nobody is touching the screen; staff when it is
+  // provably safe (see staffSafeNow) and they have been idle for a minute.
   setInterval(() => {
     const kiosk = state.kiosk || isDispatchPath();
-    if (!state.ready || !kiosk || recentlyReloaded()) return;
-    if (canReloadNow()) applyUpdate();
+    if (!state.ready || recentlyReloaded()) return;
+    if (kiosk) { if (canReloadNow()) applyUpdate(); return; }
+    maybeStaffReload(false);
   }, KIOSK_POLL_MS);
 
   // Test / support hook: lets a person (or the smoke suite) see the build and poke a check.
@@ -174,26 +208,6 @@ export function startUpdateWatcher() {
 /* ----- React bits ----- */
 export function useUpdateState() {
   return useSyncExternalStore(subscribe, getState, getState);
-}
-
-// Small gold pill, top centre, for normal staff sessions. Kiosks get nothing
-// on screen: they reload on their own.
-export function UpdateBanner() {
-  const s = useUpdateState();
-  const kiosk = s.kiosk || isDispatchPath();
-  if (!s.ready || kiosk) return null;
-  return (
-    <div style={{ position: "fixed", top: "max(8px, calc(env(safe-area-inset-top) + 6px))", left: 0, right: 0, display: "flex", justifyContent: "center", zIndex: 100000, pointerEvents: "none" }}>
-      <button
-        type="button"
-        data-testid="update-banner"
-        onClick={() => applyUpdate()}
-        style={{ pointerEvents: "auto", background: "#E8C34A", color: "#0A0A09", border: "1px solid #C9A227", borderRadius: 999, padding: "9px 18px", minHeight: 38, fontSize: 13.5, fontWeight: 700, cursor: "pointer", boxShadow: "0 6px 18px -6px rgba(0,0,0,0.7)", maxWidth: "92vw", fontFamily: "inherit" }}
-      >
-        New version — tap to update
-      </button>
-    </div>
-  );
 }
 
 // Subtle build id, so a person can tell which version a device is running.
