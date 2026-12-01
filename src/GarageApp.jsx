@@ -3521,9 +3521,82 @@ function proformaSeedFromJob(job) {
     job_id: job.id, customer_id: job.customerId || null,
     entity: job.commissionEntity === "head_office" ? "ZH" : "ZB",
     bill_to: { name: job.customerName || "", phone: job.customerPhone || "", trn: "", address: "", email: "" },
-    car: { makeModel: composeMakeModel(v.make, v.model, job.makeModel || ""), make: v.make, model: v.model, color: v.color, bodyType: v.bodyType, plate: job.plate || "", vin: "", year: v.modelYear },
+    car: { makeModel: composeMakeModel(v.make, v.model, job.makeModel || ""), make: v.make, model: v.model, color: v.color, bodyType: v.bodyType, ...plateAndVin(job.plate), year: v.modelYear },
     lines: rows.length ? linesFromInvoiceRows(rows) : [blankLine()],
   };
+}
+// A job entered with no plate keeps its VIN in the plate field (New Job VIN
+// mode). A stored plate that is a bare 11-17 character code with letters and
+// digits and no emirate is treated as a VIN so documents print it as one.
+function plateAndVin(raw) {
+  const t = String(raw || "").trim();
+  if (/^[A-HJ-NPR-Z0-9]{11,17}$/i.test(t) && /[0-9]/.test(t) && /[A-Za-z]/.test(t)) return { plate: "", vin: t.toUpperCase() };
+  return { plate: t, vin: "" };
+}
+// ---- one bill for several cars (stored inside the existing car jsonb) ----
+function proformaCarEntryFromJob(job) {
+  const v = vehicleForDocs(job);
+  return { job_id: job.id, ...plateAndVin(job.plate), make: v.make || "", model: v.model || "", makeModel: composeMakeModel(v.make, v.model, job.makeModel || ""), color: v.color || "", bodyType: v.bodyType || "", year: v.modelYear || "" };
+}
+function proformaCarEntryFromCar(car, jobId) {
+  const split = car.plate && !car.vin ? plateAndVin(car.plate) : { plate: car.plate || "", vin: car.vin || "" };
+  return { job_id: jobId || null, ...split, make: car.make || "", model: car.model || "", makeModel: car.makeModel || composeMakeModel(car.make, car.model, ""), color: car.color || "", bodyType: car.bodyType || "", year: car.year || "" };
+}
+// "Patrol white · ABC12345" / "Patrol white · VIN …123456" / "Car 2"
+function proformaCarTag(c, n) {
+  const name = [c.model || c.make || c.makeModel, c.color ? String(c.color).toLowerCase() : ""].filter(Boolean).join(" ");
+  const ident = c.plate ? c.plate : c.vin ? `VIN …${String(c.vin).slice(-6)}` : "";
+  return [name, ident].filter(Boolean).join(" · ") || `Car ${n}`;
+}
+function proformaCars(p) {
+  const c = p && p.car && p.car.cars;
+  return Array.isArray(c) && c.length >= 2 ? c : null;
+}
+const carKey = (c) => c.job_id || "car1";
+function proformaAddCar(p, job) {
+  const had = proformaCars(p);
+  const cars = had ? had.slice() : [proformaCarEntryFromCar(p.car || {}, p.job_id)];
+  const entry = proformaCarEntryFromJob(job);
+  const isBlank = (l) => !String(l.desc || "").trim() && !String(l.price == null ? "" : l.price).trim();
+  let lines = (p.lines || []).filter((l) => !isBlank(l));
+  if (!had) {
+    const t0 = proformaCarTag(cars[0], 1);
+    lines = lines.map((l) => (l.carJob ? l : { ...l, carJob: carKey(cars[0]), desc: `${t0} — ${l.desc || ""}` }));
+  }
+  cars.push(entry);
+  const t = proformaCarTag(entry, cars.length);
+  const { rows } = buildInvoiceLineItems(job);
+  lines = [...lines, ...linesFromInvoiceRows(rows).map((l) => ({ ...l, carJob: carKey(entry), desc: `${t} — ${l.desc}` }))];
+  return { ...p, car: { ...p.car, cars }, lines: lines.length ? lines : [blankLine()] };
+}
+function proformaRemoveCar(p, idx) {
+  const cars = proformaCars(p);
+  if (!cars || idx < 1 || idx >= cars.length) return p;
+  const gone = carKey(cars[idx]);
+  let lines = (p.lines || []).filter((l) => l.carJob !== gone);
+  const left = cars.filter((_, i) => i !== idx);
+  const car = { ...p.car, cars: left };
+  if (left.length < 2) {
+    delete car.cars;
+    const k = carKey(left[0]), pre = `${proformaCarTag(left[0], 1)} — `;
+    lines = lines.map((l) => {
+      if (l.carJob !== k) return l;
+      const { carJob: _c, ...rest } = l;
+      return { ...rest, desc: String(rest.desc || "").startsWith(pre) ? rest.desc.slice(pre.length) : rest.desc };
+    });
+  }
+  return { ...p, car, lines: lines.length ? lines : [blankLine()] };
+}
+// For lists: first plate (or VIN) plus a count when it is a multi-car bill.
+function proformaPlateText(p) {
+  const cars = proformaCars(p);
+  const one = (c) => c.plate || c.vin || "";
+  if (cars) return `${one(cars[0]) || "Car 1"} +${cars.length - 1}`;
+  return one(p.car || {});
+}
+function proformaCarsSearchText(p) {
+  const cars = proformaCars(p);
+  return cars ? cars.map((c) => [c.plate, c.vin, c.makeModel, c.make, c.model].filter(Boolean).join(" ")).join(" ") : "";
 }
 // A revision is a new draft that will replace (void) the issued original.
 function proformaRevisionSeed(p) {
@@ -3688,9 +3761,9 @@ async function loadReconciliationData() {
     const methods = [...new Set((paysBy[p.id] || []).map((x) => (PAYMENT_METHODS.find((m) => m.key === x.method) || {}).label))].join(" + ");
     items.push({
       key: `proforma:${p.id}`, docType: "proforma", docId: p.id, type: "Proforma", number: p.number, date: (p.issued_at || "").slice(0, 10),
-      client: p.bill_to?.name || "", trn: p.bill_to?.trn || "", plate: p.car?.plate || p.car?.vin || "",
+      client: p.bill_to?.name || "", trn: p.bill_to?.trn || "", plate: proformaCars(p) ? proformaCars(p).map((c) => c.plate || c.vin || "").filter(Boolean).join(" / ") : p.car?.plate || p.car?.vin || "",
       excl: fmtMoney(t.subtotalExcl), vat: fmtMoney(t.totalVat), incl: fmtMoney(t.totalIncl), inclNum: t.totalIncl,
-      collected: fmtMoney(s.collected), payment: methods || "Unpaid", ref: p.job_id ? `Job ${String(p.job_id).slice(0, 8).toUpperCase()}` : "",
+      collected: fmtMoney(s.collected), payment: methods || "Unpaid", ref: proformaCars(p) ? `${proformaCars(p).length} jobs` : p.job_id ? `Job ${String(p.job_id).slice(0, 8).toUpperCase()}` : "",
     });
   }
   for (const j of jobs.ok ? jobs.data || [] : []) {
@@ -3875,15 +3948,23 @@ function generateProformaPDF(p) {
   const noteLines = [];
   // Structured make/model when the proforma has them (raised from a new
   // job card); older proformas only ever had the combined string.
-  if (car.make) {
-    noteLines.push(`MAKE: ${car.make}`);
-    if (car.model) noteLines.push(`MODEL: ${car.model}`);
-  } else if (car.makeModel) noteLines.push(`MAKE/MODEL: ${car.makeModel}`);
-  if (car.year) noteLines.push(`YEAR: ${car.year}`);
-  if (car.color) noteLines.push(`COLOR: ${car.color}`);
-  if (car.bodyType && BODY_TYPE_LABEL[car.bodyType]) noteLines.push(`BODY TYPE: ${BODY_TYPE_LABEL[car.bodyType]}`);
-  if (car.plate) noteLines.push(`PLATE NO: ${car.plate}`);
-  if (car.vin) noteLines.push(`VIN: ${car.vin}`);
+  const multiCars = proformaCars(p);
+  if (multiCars) {
+    noteLines.push(`VEHICLES: ${multiCars.length}`);
+    multiCars.forEach((c, i) => {
+      noteLines.push(`${i + 1}. ${[c.make ? composeMakeModel(c.make, c.model, "") : c.makeModel, c.color, c.bodyType && BODY_TYPE_LABEL[c.bodyType] ? BODY_TYPE_LABEL[c.bodyType] : "", c.plate ? `Plate ${c.plate}` : c.vin ? `VIN ${c.vin}` : ""].filter(Boolean).join(" · ")}`);
+    });
+  } else {
+    if (car.make) {
+      noteLines.push(`MAKE: ${car.make}`);
+      if (car.model) noteLines.push(`MODEL: ${car.model}`);
+    } else if (car.makeModel) noteLines.push(`MAKE/MODEL: ${car.makeModel}`);
+    if (car.year) noteLines.push(`YEAR: ${car.year}`);
+    if (car.color) noteLines.push(`COLOR: ${car.color}`);
+    if (car.bodyType && BODY_TYPE_LABEL[car.bodyType]) noteLines.push(`BODY TYPE: ${BODY_TYPE_LABEL[car.bodyType]}`);
+    if (car.plate) noteLines.push(`PLATE NO: ${car.plate}`);
+    if (car.vin) noteLines.push(`VIN: ${car.vin}`);
+  }
   if (p.notes) doc.splitTextToSize(p.notes, right - margin).forEach((l) => noteLines.push(l));
   noteLines.forEach((l) => { if (y > 790) { doc.addPage(); watermark(); y = 50; } doc.text(l, margin - 6, y); y += 10.5; });
 
@@ -3933,9 +4014,10 @@ function generateReceiptPDF(p, payment, summary) {
     row("Bank", payment.cheque_bank);
     row("Cheque date", payment.cheque_date ? formatLongDate(`${payment.cheque_date}T12:00:00`) : "");
   }
-  row("Against", `Proforma ${p.number}${p.car?.plate ? ` · ${p.car.plate}` : ""}`);
+  const rcCars = proformaCars(p);
+  row("Against", rcCars ? `Proforma ${p.number} · ${rcCars.length} vehicles` : `Proforma ${p.number}${p.car?.plate ? ` · ${p.car.plate}` : ""}`);
   const car = p.car || {};
-  const vehicle = [car.make ? composeMakeModel(car.make, car.model, "") : car.makeModel, car.year, car.color, car.bodyType ? BODY_TYPE_LABEL[car.bodyType] : ""].filter(Boolean).join(" · ");
+  const vehicle = rcCars ? "" : [car.make ? composeMakeModel(car.make, car.model, "") : car.makeModel, car.year, car.color, car.bodyType ? BODY_TYPE_LABEL[car.bodyType] : ""].filter(Boolean).join(" · ");
   if (vehicle) row("Vehicle", vehicle);
   if (summary) {
     row("Proforma total", `AED ${fmtMoney(docTotals(p).totalIncl)}`);
@@ -4544,6 +4626,7 @@ const BODY_TYPES = [
   { key: "sedan", label: "Sedan" },
   { key: "coupe", label: "Coupe" },
   { key: "pickup", label: "Pickup" },
+  { key: "motorbike", label: "Motorbike" },
 ];
 const BODY_TYPE_LABEL = Object.fromEntries(BODY_TYPES.map((b) => [b.key, b.label]));
 
@@ -4555,9 +4638,16 @@ const BODY_TYPE_HINTS_PICKUP = ["raptor", "f-150", "f150", "sierra", "silverado"
 const BODY_TYPE_HINTS_COUPE = ["911", "812", "r8", "revuelto", "huracán", "huracan", "mustang", "sl 500", "s-class coupe", "spectre", "continental gt", "roma", "sf90"];
 const BODY_TYPE_HINTS_SUV = ["patrol", "land cruiser", "lx 570", "lx 600", "lx 700", "gx", "g 63", "gls", "escalade", "tahoe", "range rover", "defender", "cullinan", "urus", "x5", "x7", "q7", "wrangler", "jimny", "tank 700", "tank 500", "zeekr 9x", "denza b8", "v 250"];
 const BODY_TYPE_HINTS_SEDAN = ["s 500", "s 580", "7 series", "750li", "s8", "a8", "ls 460l", "ls 500", "model 3", "c 300", "e 300", "s90", "ghost", "phantom", "eqs", "taycan", "mini cooper"];
+// Clearly bike-only makes/models, checked first. Matched as whole words so a
+// short code like r1 or r6 never trips on "gr1" or a model year.
+const BODY_TYPE_HINTS_MOTORBIKE = ["ducati", "harley", "ktm", "triumph", "aprilia", "mv agusta", "kawasaki", "vespa", "royal enfield", "panigale", "ninja", "hayabusa", "gsx", "cbr", "r1", "r6", "s 1000 rr", "s1000rr", "gs 1250", "r 1250"];
+function hintMatches(s, k) {
+  return (" " + s.replace(/[^a-z0-9]+/g, " ") + " ").includes(" " + k + " ");
+}
 function suggestBodyType(make, model) {
   const s = `${make || ""} ${model || ""}`.trim().toLowerCase();
   if (!s) return null;
+  if (BODY_TYPE_HINTS_MOTORBIKE.some((k) => hintMatches(s, k))) return "motorbike";
   if (BODY_TYPE_HINTS_PICKUP.some((k) => s.includes(k))) return "pickup";
   if (BODY_TYPE_HINTS_COUPE.some((k) => s.includes(k))) return "coupe";
   if (BODY_TYPE_HINTS_SUV.some((k) => s.includes(k))) return "suv";
@@ -4677,6 +4767,13 @@ function BodyTypeIcon({ type, color }) {
       <path d="M37 16 L58 16 Q61 16 61 19 L61 24 L37 24 Z" />
       <circle cx="14" cy="25" r="4" fill={color} stroke="none" />
       <circle cx="50" cy="25" r="4" fill={color} stroke="none" />
+    </svg>
+  );
+  if (type === "motorbike") return (
+    <svg {...common}>
+      <circle cx="13" cy="23" r="7" />
+      <circle cx="51" cy="23" r="7" />
+      <path d="M13 23 L24 12 L40 12 L51 23 M24 12 L20 7 L15 7 M40 12 L44 6 L50 6 M26 12 Q31 8 37 10 L40 12 M30 23 L38 16" />
     </svg>
   );
   // sedan (default)
@@ -13143,7 +13240,7 @@ function BillingScreen({ session, team, setTeam, onBack, onOpen, onNew }) {
     if (filter === "unpaid" && !(p.status === "issued" && st.s.status !== "paid")) return false;
     if (filter === "paid" && !(p.status === "issued" && st.s.status === "paid")) return false;
     if (!q) return true;
-    return [p.number, p.bill_to?.name, p.bill_to?.phone, p.car?.plate, p.car?.makeModel].some((v) => String(v || "").toLowerCase().includes(q));
+    return [p.number, p.bill_to?.name, p.bill_to?.phone, p.car?.plate, p.car?.vin, p.car?.makeModel, proformaCarsSearchText(p)].some((v) => String(v || "").toLowerCase().includes(q));
   });
 
   const pending = (recon.items || []).length;
@@ -13204,7 +13301,7 @@ function BillingScreen({ session, team, setTeam, onBack, onOpen, onNew }) {
                   <div style={{ minWidth: 0 }}>
                     <div style={{ fontFamily: MONO_FONT, fontWeight: 600, fontSize: 14, color: COLORS.ink }}>{p.number || "Draft"}</div>
                     <div style={{ fontSize: 12.5, color: COLORS.ink, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.bill_to?.name || "No client yet"}</div>
-                    <div style={{ fontSize: 11.5, color: COLORS.muted, marginTop: 1 }}>{[p.car?.makeModel, p.car?.plate].filter(Boolean).join(" · ")}</div>
+                    <div style={{ fontSize: 11.5, color: COLORS.muted, marginTop: 1 }}>{proformaCars(p) ? `${proformaCars(p).length} cars · ${proformaPlateText(p)}` : [p.car?.makeModel, p.car?.plate].filter(Boolean).join(" · ")}</div>
                   </div>
                   <div style={{ textAlign: "right", flexShrink: 0 }}>
                     <div style={{ fontFamily: MONO_FONT, fontWeight: 700, fontSize: 14, color: COLORS.gold }}>{moneyText(st.t.totalIncl)}</div>
@@ -13421,6 +13518,20 @@ function ProformaEditor({ seed, session, onCancel, onDone }) {
   const totals = computeTotals(p.lines, Number(p.vat_rate));
   const problems = issueProblems(p);
   const isRevision = !!p.supersedes;
+  const cars = proformaCars(p);
+  const [picking, setPicking] = useState(false);
+  const [pickJobs, setPickJobs] = useState(null); // null = loading, [] = none
+  const canAddCar = !!p.customer_id && p.status === "draft";
+  const openPicker = async () => {
+    setPicking(true); setPickJobs(null);
+    const res = await sbFetch(`jobs?customer_id=eq.${encodeURIComponent(p.customer_id)}&select=*&order=created_at.desc&limit=100`);
+    setPickJobs(res.ok && Array.isArray(res.data) ? res.data.map(rowToJob) : []);
+  };
+  const onBill = new Set([p.job_id, ...(cars || []).map((c) => c.job_id)].filter(Boolean));
+  // Collected cars stay pickable: bills are often made (or settled) after the cars have gone.
+  const pickable = (pickJobs || []).filter((j) => !onBill.has(j.id));
+  const addCar = (job) => { setP((cur) => proformaAddCar(cur, job)); setPicking(false); };
+  const dropCar = (i) => setP((cur) => proformaRemoveCar(cur, i));
 
   const finish = (row) => onDone(row);
   const saveDraft = async () => {
@@ -13464,10 +13575,24 @@ function ProformaEditor({ seed, session, onCancel, onDone }) {
       </div>
 
       <div style={billCard}>
-        <div style={{ ...smallLabel, marginBottom: 10 }}>Vehicle</div>
+        <div style={{ ...smallLabel, marginBottom: 10 }}>{cars ? `Vehicles on this bill (${cars.length})` : "Vehicle"}</div>
+        {cars && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 10 }}>
+            {cars.map((c, i) => (
+              <div key={carKey(c) + i} data-testid="bill-car-row" style={{ display: "flex", alignItems: "center", gap: 8, background: COLORS.panel2, border: `1px solid ${COLORS.line}`, borderRadius: 12, padding: "10px 12px" }}>
+                <div style={{ flex: 1, minWidth: 0, fontSize: 14, color: COLORS.ink }}>
+                  <div style={{ fontWeight: 700 }}>{proformaCarTag(c, i + 1)}</div>
+                  <div style={{ fontSize: 12, color: COLORS.muted }}>{[c.makeModel, c.color].filter(Boolean).join(" · ")}</div>
+                </div>
+                {i > 0 && <button onClick={() => dropCar(i)} className="mrcap-press" aria-label={`Remove ${proformaCarTag(c, i + 1)} from this bill`} style={{ ...iconBtnStyle, flexShrink: 0, width: 44, height: 44 }}><X size={18} color={COLORS.muted} /></button>}
+              </div>
+            ))}
+          </div>
+        )}
         {/* Older proformas only have the combined string — keep editing it
             as-is; everything new gets separate Make and Model, with
             makeModel kept in step for anything that still reads it. */}
+        {!cars && (<>
         {!p.car.make && p.car.makeModel ? (
           <Field label="Make / model"><input style={inp} value={p.car.makeModel} onChange={(e) => setCar("makeModel", e.target.value)} /></Field>
         ) : (
@@ -13489,6 +13614,36 @@ function ProformaEditor({ seed, session, onCancel, onDone }) {
           <div style={{ flex: 1 }}><Field label="Plate no."><input style={{ ...inp, fontFamily: MONO_FONT }} value={p.car.plate} onChange={(e) => setCar("plate", e.target.value.toUpperCase())} /></Field></div>
         </div>
         <Field label="VIN (optional)"><input style={{ ...inp, fontFamily: MONO_FONT }} value={p.car.vin} onChange={(e) => setCar("vin", e.target.value.toUpperCase())} /></Field>
+        </>)}
+        {canAddCar && !picking && (
+          <button onClick={openPicker} className="mrcap-press" style={{ ...secondaryBtnStyle, width: "100%", minHeight: 48, display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}><Plus size={15} /> Add another car from this customer</button>
+        )}
+        {picking && (
+          <div data-testid="bill-car-picker">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "4px 0 8px" }}>
+              <div style={{ fontWeight: 700, color: COLORS.ink, fontSize: 14 }}>Pick a car to add</div>
+              <button onClick={() => setPicking(false)} className="mrcap-press" style={{ ...secondaryBtnStyle, minHeight: 0, padding: "8px 14px", fontSize: 13 }}>Cancel</button>
+            </div>
+            {pickJobs === null ? <div style={{ fontSize: 13, color: COLORS.muted }}>Loading…</div> : pickable.length === 0 ? (
+              <div style={{ fontSize: 13, color: COLORS.muted }}>No other jobs for this customer to add.</div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {pickable.map((j) => {
+                  const v = plateAndVin(j.plate);
+                  const rows = buildInvoiceLineItems(j).rows;
+                  const svc = rows.length ? rows.map((r) => r.desc).join(", ") : (j.serviceTypes || []).map((k) => (SERVICES.find((x) => x.key === k) || {}).label || k).join(", ");
+                  return (
+                    <button key={j.id} data-testid="bill-car-option" onClick={() => addCar(j)} className="mrcap-press" style={{ textAlign: "left", background: COLORS.panel2, border: `1px solid ${COLORS.line}`, borderRadius: 12, padding: "12px 14px", minHeight: 56, cursor: "pointer", color: COLORS.ink }}>
+                      <div style={{ fontWeight: 700, fontSize: 15, fontFamily: MONO_FONT }}>{v.plate || (v.vin ? `VIN …${v.vin.slice(-6)}` : "No plate")}</div>
+                      <div style={{ fontSize: 13, marginTop: 2 }}>{[composeMakeModel(j.make, j.model, j.makeModel || ""), j.color].filter(Boolean).join(" · ") || "Car"}</div>
+                      <div style={{ fontSize: 12, color: COLORS.muted, marginTop: 2 }}>{[j.createdAt ? new Date(j.createdAt).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" }) : "", svc].filter(Boolean).join(" · ")}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div style={{ ...smallLabel, margin: "4px 2px 8px" }}>Lines</div>
@@ -13650,7 +13805,7 @@ function ProformaDetail({ id, session, team, onBack, onEditDraft, onRevise, onOp
   };
 
   const pdf = () => { const doc = generateProformaPDF(p); doc.save(`MrCAP-Proforma-${p.number || "DRAFT"}.pdf`); };
-  const waText = `Hello ${p.bill_to?.name || ""}, here is proforma ${p.number} for ${[p.car?.makeModel, p.car?.plate].filter(Boolean).join(" ") || "your vehicle"}: AED ${fmtMoney(t.totalIncl)}${p.payment_terms ? ` (${p.payment_terms})` : ""}. Thank you, Mr.CAP.`;
+  const waText = `Hello ${p.bill_to?.name || ""}, here is proforma ${p.number} for ${proformaCars(p) ? `${proformaCars(p).length} vehicles` : [p.car?.makeModel, p.car?.plate].filter(Boolean).join(" ") || "your vehicle"}: AED ${fmtMoney(t.totalIncl)}${p.payment_terms ? ` (${p.payment_terms})` : ""}. Thank you, Mr.CAP.`;
   const rec = state.reconciliation;
 
   return (
@@ -13660,7 +13815,7 @@ function ProformaDetail({ id, session, team, onBack, onEditDraft, onRevise, onOp
           <div style={{ minWidth: 0 }}>
             <div style={{ fontFamily: MONO_FONT, fontWeight: 700, fontSize: 17, color: COLORS.ink, letterSpacing: 0.3 }}>{p.number || "Draft (not issued)"}</div>
             <div style={{ fontSize: 13, color: COLORS.ink, marginTop: 4 }}>{p.bill_to?.name}</div>
-            <div style={{ fontSize: 12, color: COLORS.muted, marginTop: 2 }}>{[p.car?.makeModel, p.car?.color, p.car?.plate || p.car?.vin].filter(Boolean).join(" · ")}</div>
+            <div style={{ fontSize: 12, color: COLORS.muted, marginTop: 2 }}>{proformaCars(p) ? `${proformaCars(p).length} vehicles: ${proformaCars(p).map((c, i) => proformaCarTag(c, i + 1)).join(", ")}` : [p.car?.makeModel, p.car?.color, p.car?.plate || p.car?.vin].filter(Boolean).join(" · ")}</div>
           </div>
           <Pill tone={st.tone}>{st.label}</Pill>
         </div>
@@ -13687,7 +13842,9 @@ function ProformaDetail({ id, session, team, onBack, onEditDraft, onRevise, onOp
           <Send size={15} /> Send on WhatsApp
         </a>
       )}
-      {p.job_id && onOpenJob && (
+      {onOpenJob && proformaCars(p) ? proformaCars(p).filter((c) => c.job_id).map((c, i) => (
+        <button key={c.job_id} onClick={() => onOpenJob(c.job_id)} className="mrcap-press" style={{ ...secondaryBtnStyle, width: "100%", marginBottom: 10 }}>Open job — {proformaCarTag(c, i + 1)}</button>
+      )) : p.job_id && onOpenJob && (
         <button onClick={() => onOpenJob(p.job_id)} className="mrcap-press" style={{ ...secondaryBtnStyle, width: "100%", marginBottom: 10 }}>Open the job card</button>
       )}
 
@@ -19241,6 +19398,9 @@ function PPFDiagramPanel({ car, mode, progress, onZoneTap, onZoneLongPress, puls
   if (!car.bodyShape) {
     return <div style={{ ...cardStyle, textAlign: "center", color: COLORS.muted, fontSize: 13, padding: 24 }}>Body shape not set yet.</div>;
   }
+  if (!svg) {
+    return <div style={{ ...cardStyle, textAlign: "center", color: COLORS.muted, fontSize: 14, padding: 24 }}>No panel diagram for motorbikes — use notes and photos.</div>;
+  }
   return (
     <div className={`ppfr-bp${locked ? " locked" : ""}`} style={{ minHeight: minHeight || undefined }}>
       {pulseKeys && pulseKeys.length > 0 && <style>{pulseKeys.map((k) => `.ppfr-bp [data-zone="${String(k).replace(/[^a-z0-9_]/gi, "")}"]{animation:ppfrNewPulse 1s ease-in-out infinite;}`).join("")}</style>}
@@ -19254,7 +19414,7 @@ function PPFDiagramPanel({ car, mode, progress, onZoneTap, onZoneLongPress, puls
 function PPFBodyShapePicker({ value, onSelect, disabled }) {
   return (
     <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8 }}>
-      {BODY_TYPES.map((b) => (
+      {BODY_TYPES.filter((b) => b.key !== "motorbike").map((b) => (
         <button
           key={b.key}
           type="button"
@@ -19460,6 +19620,8 @@ function PPFScopeEditor({ job, session, team, onSaved }) {
           <div style={{ fontSize: 13, color: COLORS.muted, marginBottom: 10 }}>Body shape wasn't set at intake — pick it to open the scope diagram.</div>
           <PPFBodyShapePicker value={bodyType} onSelect={chooseBodyType} disabled={!canEdit || savingBodyType} />
         </div>
+      ) : effectiveBodyType === "motorbike" ? (
+        <div style={{ fontSize: 14, color: COLORS.muted, lineHeight: 1.5 }}>No panel diagram for motorbikes — use notes and photos.</div>
       ) : (
         <fieldset disabled={!canEdit} style={{ border: "none", padding: 0, margin: 0, minWidth: 0 }}>
           {!chosen && <div style={{ fontSize: 13, fontWeight: 700, color: COLORS.goldBright, marginBottom: 6 }}>Pick what the PPF team should do:</div>}
