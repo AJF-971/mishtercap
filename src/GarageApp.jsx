@@ -5737,8 +5737,19 @@ export default function GarageApp() {
   const [activeId, setActiveId] = useState(null);
   const [activeJob, setActiveJob] = useState(null); // full job object, when we already have it in memory
   const [index, setIndex] = useState([]);
+  // Two different problems, kept apart so the board never says one when it means the other:
+  //  - syncState / syncError: LOADING the job list (idle | syncing | ok | failed).
+  //  - saveIssue: a CHANGE the server refused ({ jobId, plate, error }). A later successful
+  //    poll doesn't make that change saved, so only a successful save of that same job, or
+  //    a manual Reload (which shows the board as the server really has it), clears it.
   const [syncState, setSyncState] = useState("idle"); // idle | syncing | ok | failed
+  const [syncError, setSyncError] = useState(null);
+  const [saveIssue, setSaveIssue] = useState(null);
   const [lastSyncedAt, setLastSyncedAt] = useState(null);
+  // One dropped request is normal on the shop Wi-Fi and fixes itself on the next poll;
+  // the red bar only appears when loading keeps failing, or nothing has loaded yet.
+  const loadFailStreakRef = useRef(0);
+  const loadedOnceRef = useRef(false);
 
   // Set right after a board tap (assign, Pass QC, Collected…): a poll that lands
   // between the tap and the save finishing must not put the old state back.
@@ -5761,12 +5772,24 @@ export default function GarageApp() {
     // changes still show up without waiting for the next poll.
     const holdUntil = holdRefreshUntilRef.current;
     if (Date.now() < holdUntil || startedAt < holdUntil) {
-      setSyncState("ok");
+      setSyncState((s) => (s === "syncing" ? "ok" : s));
       if (holdRetryRef.current) clearTimeout(holdRetryRef.current);
       holdRetryRef.current = setTimeout(() => { holdRetryRef.current = null; refreshIndex(); }, Math.max(300, holdUntil - Date.now() + 300));
-      return;
+      return !!idx;
     }
-    if (!idx) { if (!wantDelta) setSyncState("failed"); return; }
+    if (!idx) {
+      loadFailStreakRef.current += 1;
+      if (loadFailStreakRef.current >= 2 || !loadedOnceRef.current) {
+        setSyncState("failed");
+        setSyncError(lastStorageError);
+      } else {
+        setSyncState((s) => (s === "syncing" ? "ok" : s));
+      }
+      return false;
+    }
+    loadFailStreakRef.current = 0;
+    loadedOnceRef.current = true;
+    setSyncError(null);
     // updated_at comes from whichever device wrote the row: a fast clock must never push the
     // watermark into the future, or later changes would be skipped. Cap it at this device's now.
     const wm = Math.min(idx.reduce((m, r) => Math.max(m, r.updatedAt || 0), 0), Date.now());
@@ -5786,7 +5809,29 @@ export default function GarageApp() {
     }
     setSyncState("ok");
     setLastSyncedAt(Date.now());
+    return true;
   }, []);
+
+  // Every screen that saves a job reports the result here.
+  const noteSave = useCallback((job, saved) => {
+    if (saved) {
+      setLastSyncedAt(Date.now());
+      setSaveIssue((cur) => (cur && job && cur.jobId === job.id ? null : cur));
+    } else {
+      setSaveIssue({ jobId: job && job.id, plate: (job && job.plate) || "", error: lastStorageError });
+    }
+  }, []);
+  // The bar's button: reload the board from the server. If that works, the board now shows
+  // exactly what the server has, so an earlier refused change is no longer hidden from anyone.
+  const retrySync = useCallback(async () => {
+    const ok = await refreshIndex();
+    if (ok) setSaveIssue(null);
+    return ok;
+  }, [refreshIndex]);
+  const resetSyncStatus = () => {
+    setSyncState("idle"); setSyncError(null); setSaveIssue(null);
+    loadFailStreakRef.current = 0;
+  };
 
   // Updates the in-memory list immediately from a full job object, without
   // waiting on a storage round-trip — keeps the UI correct even when
@@ -5844,7 +5889,12 @@ export default function GarageApp() {
       // A Smartech portal session never needs the shop-wide job index —
       // it fetches its own scoped list instead (see SmartechPortal), so
       // skip the shared fetch entirely for it.
-      if (!isSmartechPortal(restoredSession) && !isPPFRoomKiosk(restoredSession)) await refreshIndex();
+      // Only when someone is already signed in: under strict mode the server
+      // refuses the job list without a session pass, and asking from the
+      // login screen used to leave a false "Didn't save to the shared
+      // server" banner (and an empty board) waiting after login. onLogin
+      // loads the list instead.
+      if (restoredSession && !isSmartechPortal(restoredSession) && !isPPFRoomKiosk(restoredSession)) await refreshIndex();
       setReady(true);
     })();
   }, [refreshIndex]);
@@ -5925,13 +5975,19 @@ export default function GarageApp() {
     setSession(s);
     saveLocalSession(s);
     setCurrentActor(s);
+    try { window.localStorage.setItem(LAST_LOGIN_KEY, member.id); } catch { /* private mode: just no highlight next time */ }
     logEvent("login", `${member.name} logged in`, s);
     registerForPush(s.id);
     // Anything saved offline while signed out goes up now, under this pass.
     if (getOfflineQueue().length) flushOfflineQueue();
+    // Load the board now, with the new pass, so it's full the moment it
+    // appears (and any stale "failed" state from before login is cleared).
+    resetSyncStatus();
+    if (!isSmartechPortal(s) && !isPPFRoomKiosk(s)) refreshIndex();
   };
   const onLogout = () => {
     if (session) logEvent("login", `${session.name} logged out`);
+    resetSyncStatus();
     setSession(null);
     saveLocalSession(null);
     setCurrentActor(null);
@@ -6048,8 +6104,8 @@ export default function GarageApp() {
       {canSeeLiveUpdates(session) && view !== "liveupdates" && view !== "smartechchat" && <InternalUpdatesWidget topRight={phoneBar} team={team} session={session} index={index} onOpenJob={(id) => openJob(id)} />}
       {view === "list" && (
         isSimplifiedRole(session)
-          ? <SimplifiedDashboard index={index} session={session} onOpen={openJob} onRefresh={refreshIndex} syncState={syncState} lastSyncedAt={lastSyncedAt} />
-          : <Dashboard desktop={isDesktop} index={index} session={session} team={team} onOpen={openJob} onJobDeleted={removeFromIndex} canArchive={canArchive} onRefresh={refreshIndex} syncState={syncState} lastSyncedAt={lastSyncedAt} onJobUpdated={(job, saved) => { upsertIndex(job); setSyncState(saved ? "ok" : "failed"); if (saved) setLastSyncedAt(Date.now()); }} onPatch={patchIndex} searchTick={searchTick} onNewCar={hasPermission(session, team, "newJob") ? () => setView("new") : undefined} />
+          ? <SimplifiedDashboard index={index} session={session} onOpen={openJob} onRefresh={retrySync} syncState={syncState} syncError={syncError} saveIssue={saveIssue} lastSyncedAt={lastSyncedAt} />
+          : <Dashboard desktop={isDesktop} index={index} session={session} team={team} onOpen={openJob} onJobDeleted={removeFromIndex} canArchive={canArchive} onRefresh={retrySync} syncState={syncState} syncError={syncError} saveIssue={saveIssue} lastSyncedAt={lastSyncedAt} onJobUpdated={(job, saved) => { upsertIndex(job); noteSave(job, saved); }} onPatch={patchIndex} searchTick={searchTick} onNewCar={hasPermission(session, team, "newJob") ? () => setView("new") : undefined} />
       )}
       {view === "more" && <MoreScreen session={session} team={team} canArchive={canArchive} onLogout={onLogout} go={(key) => (key === "report" ? setReportTick((t) => t + 1) : setView(key))} />}
       {/* Desktop has no fade (below), so without this the last row of the
@@ -6073,15 +6129,15 @@ export default function GarageApp() {
         <BottomNav view={view} canNew={hasPermission(session, team, "newJob")} onBoard={() => { if (view !== "list") setView("list"); else window.scrollTo({ top: 0, behavior: "smooth" }); }} onNew={() => setView("new")} onSearch={() => { if (view !== "list") setView("list"); setSearchTick((t) => t + 1); }} onMore={() => { if (view !== "more") setView("more"); }} />
       )}
       {view === "new" && hasPermission(session, team, "newJob") && (
-        <NewJobForm session={session} team={team} onCreated={(job, saved, note) => { upsertIndex(job); setSyncState(saved ? "ok" : "failed"); if (saved) setLastSyncedAt(Date.now()); openJob(job.id, job); if (note) flash(note); }} onCancel={() => window.history.back()} />
+        <NewJobForm session={session} team={team} onCreated={(job, saved, note) => { upsertIndex(job); noteSave(job, saved); openJob(job.id, job); if (note) flash(note); }} onCancel={() => window.history.back()} />
       )}
       {view === "new" && !hasPermission(session, team, "newJob") && <AccessDenied onBack={() => window.history.back()} />}
       {view === "park" && isFullDashboardRole(session) && (
-        <ParkVehicleForm session={session} onCreated={(job, saved) => { upsertIndex(job); setSyncState(saved ? "ok" : "failed"); if (saved) setLastSyncedAt(Date.now()); openJob(job.id, job); }} onCancel={() => window.history.back()} />
+        <ParkVehicleForm session={session} onCreated={(job, saved) => { upsertIndex(job); noteSave(job, saved); openJob(job.id, job); }} onCancel={() => window.history.back()} />
       )}
       {view === "park" && !isFullDashboardRole(session) && <AccessDenied onBack={() => window.history.back()} />}
       {view === "detail" && activeId && (
-        <JobDetail id={activeId} initialJob={activeJob} session={session} team={team} onChanged={(job, saved) => { upsertIndex(job); setActiveJob(job); setSyncState(saved ? "ok" : "failed"); if (saved) setLastSyncedAt(Date.now()); }} onBack={() => window.history.back()} canArchive={canArchive} onDeleted={(jobId) => { removeFromIndex(jobId); window.history.back(); }} onCreateProforma={(job) => newProforma(proformaSeedFromJob(job))} />
+        <JobDetail id={activeId} initialJob={activeJob} session={session} team={team} onChanged={(job, saved) => { upsertIndex(job); setActiveJob(job); noteSave(job, saved); }} onBack={() => window.history.back()} canArchive={canArchive} onDeleted={(jobId) => { removeFromIndex(jobId); window.history.back(); }} onCreateProforma={(job) => newProforma(proformaSeedFromJob(job))} />
       )}
       {view === "team" && (hasPermission(session, team, "team") || canRemoveAccess(session)) && (
         <TeamScreen team={team} setTeam={setTeam} session={session} onBack={() => window.history.back()} onImport={() => setView("import")} onServices={() => setView("services")} canServices={hasPermission(session, team, "services")} onActivityLog={() => setView("activitylog")} onNotify={() => setView("notify")} />
@@ -6179,6 +6235,8 @@ export default function GarageApp() {
 /* ---------------- Login (name grid + PIN) ---------------- */
 
 const DISABLED_LOGIN_TEXT = "This login has been switched off. Ask the office.";
+// Who last signed in on this device — the PC login starts with them highlighted.
+const LAST_LOGIN_KEY = "mrcap_last_login_id";
 function LoginScreen({ team, setTeam, onLogin }) {
   const [picked, setPicked] = useState(null);
   const [pin, setPin] = useState("");
@@ -6222,27 +6280,92 @@ function LoginScreen({ team, setTeam, onLogin }) {
     setMode(member.hasPin ? "enter" : "set");
   };
 
-  const press = (d) => { if (!locked && pin.length < 4) setPin((p) => p + d); };
+  const press = (d) => { if (!locked && pin.length < 4) setPin((p) => (p.length < 4 ? p + d : p)); };
   const backspace = () => { if (!locked) setPin((p) => p.slice(0, -1)); };
   const dialRotation = pin.length * 90; // one quarter-turn per digit — the dial "clicks" shut
 
-  // A real keyboard works on the PIN pad too (front desk / office PC):
-  // 0-9 types a digit, Backspace deletes, Enter is accepted (the 4th digit
-  // already signs in on its own, so it never needs to do anything more).
+  // PC = a real mouse and keyboard. There the whole login works from the keyboard:
+  // type your name (or arrow to it) + Enter, then type the PIN. Phones and tablets
+  // keep the tap-only screen and never see the keyboard hints.
+  const isPC = useMemo(() => {
+    try { return window.matchMedia("(hover: hover) and (pointer: fine)").matches; } catch { return false; }
+  }, []);
+  const pickable = team.filter((m) => !isNameOnly(m) && !isDisabled(m));
+  // The highlighted name tile (PC only). Starts on whoever last signed in on this computer,
+  // so on your own PC it's just Enter, then the PIN.
+  const [hiId, setHiId] = useState(() => {
+    if (!isPC) return null;
+    try { return window.localStorage.getItem(LAST_LOGIN_KEY) || null; } catch { return null; }
+  });
+  const hiMember = pickable.find((m) => m.id === hiId) || null;
+  const typedRef = useRef({ text: "", at: 0 });
+
+  // Names screen, PC: letters jump to the matching name, arrows move, Enter opens it.
+  useEffect(() => {
+    if (picked || !isPC) return undefined;
+    const onKey = (e) => {
+      const t = e.target;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!pickable.length) return;
+      const idx = hiMember ? pickable.indexOf(hiMember) : -1;
+      const move = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: 3, ArrowUp: -3 }[e.key];
+      if (move) {
+        e.preventDefault();
+        const next = idx < 0 ? 0 : Math.min(pickable.length - 1, Math.max(0, idx + move));
+        setHiId(pickable[next].id);
+        return;
+      }
+      if (e.key === "Enter") {
+        if (hiMember) { e.preventDefault(); pick(hiMember); }
+        return;
+      }
+      if (e.key === "Escape") { setHiId(null); typedRef.current = { text: "", at: 0 }; return; }
+      if (e.key === "Backspace") {
+        e.preventDefault();
+        typedRef.current = { text: typedRef.current.text.slice(0, -1), at: Date.now() };
+        return;
+      }
+      if (e.key.length === 1 && /[\p{L}\p{N} .'-]/u.test(e.key)) {
+        e.preventDefault();
+        const now = Date.now();
+        const text = (now - typedRef.current.at > 1200 ? "" : typedRef.current.text) + e.key.toLowerCase();
+        typedRef.current = { text, at: now };
+        const lower = (m) => String(m.name || "").toLowerCase();
+        const hit = pickable.find((m) => lower(m).startsWith(text)) || pickable.find((m) => lower(m).includes(text));
+        if (hit) setHiId(hit.id);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line
+  }, [picked, isPC, team, hiId]);
+  useEffect(() => {
+    if (picked || !hiId) return;
+    const el = document.querySelector(`[data-login-id="${CSS.escape(hiId)}"]`);
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: "nearest" });
+  }, [hiId, picked]);
+
+  // PIN pad: a real keyboard works here on every device that has one (top-row digits
+  // and the number pad, with or without Num Lock), Backspace deletes, Escape goes back
+  // to the names. The 4th digit signs in on its own, so Enter has nothing left to do.
   useEffect(() => {
     if (!picked) return undefined;
     const onKey = (e) => {
       const t = e.target;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (/^[0-9]$/.test(e.key)) { e.preventDefault(); press(e.key); }
-      else if (e.key === "Backspace") { e.preventDefault(); backspace(); }
+      const numpad = /^Numpad([0-9])$/.exec(e.code || "");
+      const digit = /^[0-9]$/.test(e.key) ? e.key : numpad ? numpad[1] : null;
+      if (digit) { e.preventDefault(); if (!e.repeat) press(digit); }
+      else if (e.key === "Backspace" || e.key === "Delete") { e.preventDefault(); backspace(); }
+      else if (e.key === "Escape") { e.preventDefault(); if (!flash) { setHiId(picked.id); setPicked(null); } }
       else if (e.key === "Enter") { e.preventDefault(); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line
-  }, [picked, locked, pin]);
+  }, [picked, locked, pin, flash]);
 
   useEffect(() => {
     if (pin.length !== 4 || !picked) return;
@@ -6336,6 +6459,12 @@ function LoginScreen({ team, setTeam, onLogin }) {
           <button onClick={backspace} aria-label="Delete last digit" style={keyBtnStyle} className="mrcap-press"><Delete size={17} color={COLORS.ink} /></button>
         </div>
 
+        {isPC && !locked && !flash && (
+          <div data-testid="pin-keyboard-hint" style={{ marginTop: 14, fontSize: FONT_SIZE.meta, color: COLORS.muted, letterSpacing: 0.3 }}>
+            Type your PIN on the keyboard · <span style={{ fontFamily: MONO_FONT }}>Esc</span> to go back
+          </div>
+        )}
+
         {locked && (
           <div style={{ marginTop: 16, fontSize: FONT_SIZE.body, color: COLORS.muted, maxWidth: 240, marginLeft: "auto", marginRight: "auto" }}>
             Ask an admin to unlock this account or reset the PIN from Team.
@@ -6372,20 +6501,26 @@ function LoginScreen({ team, setTeam, onLogin }) {
           <span style={{ height: 1, width: 28, background: "linear-gradient(90deg, rgba(201,162,39,0.7), transparent)" }} />
         </div>
         <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 30, color: COLORS.ink, lineHeight: 1.1 }}>Who's this?</div>
-        <div style={{ fontSize: FONT_SIZE.base, color: COLORS.muted, marginTop: 8, letterSpacing: 0.2 }}>Tap your name</div>
+        <div style={{ fontSize: FONT_SIZE.base, color: COLORS.muted, marginTop: 8, letterSpacing: 0.2 }}>
+          {isPC ? <>Click your name — or type it and press <span style={{ fontFamily: MONO_FONT, color: COLORS.ink }}>Enter</span></> : "Tap your name"}
+        </div>
       </div>
       {/* Name tiles, three across: the whole team fits in about one screen
           instead of a long list to scroll. */}
       <div style={{ position: "relative", display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 10 }}>
-        {team.filter((m) => !isNameOnly(m) && !isDisabled(m)).map((m, i) => {
+        {pickable.map((m, i) => {
           const roleColor = (ROLE_DEFS[m.role] || {}).color || COLORS.gold;
           const oneLine = { maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
+          const isHi = isPC && hiMember && hiMember.id === m.id;
           return (
             <button
               key={m.id}
+              data-login-id={m.id}
+              data-testid="login-tile"
+              aria-current={isHi ? "true" : undefined}
               onClick={() => pick(m)}
               className="mrcap-press mrcap-fade"
-              style={{ animationDelay: `${Math.min(i, 12) * 30}ms`, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 6, minWidth: 0, minHeight: 104, boxSizing: "border-box", padding: "10px 6px", borderRadius: 16, border: `1px solid ${COLORS.line}`, background: COLORS.panel, cursor: "pointer" }}
+              style={{ animationDelay: `${Math.min(i, 12) * 30}ms`, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 6, minWidth: 0, minHeight: 104, boxSizing: "border-box", padding: "10px 6px", borderRadius: 16, border: `1px solid ${isHi ? COLORS.gold : COLORS.line}`, boxShadow: isHi ? `0 0 0 2px ${COLORS.gold}` : "none", background: isHi ? COLORS.panel2 : COLORS.panel, cursor: "pointer", transition: "box-shadow 0.15s ease, border-color 0.15s ease" }}
             >
               <span aria-hidden="true" style={{ width: 40, height: 40, borderRadius: "50%", flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", background: `${roleColor}26`, border: `1px solid ${roleColor}88`, color: COLORS.ink, fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 18 }}>{(m.name || "?").slice(0, 2).toUpperCase()}</span>
               <span style={{ ...oneLine, fontWeight: 600, fontSize: 14, color: COLORS.ink }}>{m.name}</span>
@@ -6631,9 +6766,22 @@ function SyncBar(props) {
   );
 }
 
-function SyncBarCore({ syncState, lastSyncedAt, onRefresh }) {
+// Turns the raw storage error text ("GET jobs 503: …") into one plain line for the bar.
+function plainSyncError(raw) {
+  const s = String(raw || "");
+  const m = s.match(/ (\d{3}):/);
+  const code = m ? Number(m[1]) : 0;
+  if (code === 401) return "This device's sign-in ran out — log in again.";
+  if (code === 403) return "The server refused it (no permission for that).";
+  if (code === 409 || code === 400 || code === 422) return "The server refused it.";
+  if (code >= 500) return "The server had a problem — try again in a minute.";
+  if (/threw|failed to fetch|network|offline/i.test(s)) return "Couldn't reach the server — check the internet.";
+  return "";
+}
+
+function SyncBarCore({ syncState, syncError, saveIssue, lastSyncedAt, onRefresh }) {
   const [refreshing, setRefreshing] = useState(false);
-  const doRefresh = async () => { setRefreshing(true); await onRefresh(); setRefreshing(false); };
+  const doRefresh = async () => { setRefreshing(true); try { await onRefresh(); } finally { setRefreshing(false); } };
   const online = useOnlineStatus();
   const pending = useOfflineQueueLength();
 
@@ -6655,28 +6803,41 @@ function SyncBarCore({ syncState, lastSyncedAt, onRefresh }) {
     );
   }
 
-  if (syncState === "failed") {
-    return (
-      <div className="mrcap-fade" style={{ background: "rgba(168,64,47,0.14)", border: `1px solid rgba(168,64,47,0.6)`, borderRadius: 14, padding: "10px 14px", marginBottom: 12 }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <span style={{ fontSize: 12.5, color: COLORS.dangerText, fontWeight: 600 }}>Didn't save to the shared server</span>
-          <button onClick={doRefresh} className="mrcap-press" style={{ fontSize: 12, color: "#fff", background: COLORS.red, border: "none", borderRadius: 10, minHeight: 34, padding: "5px 12px", cursor: "pointer", fontWeight: 700, flexShrink: 0 }}>{refreshing ? "…" : "Retry"}</button>
-        </div>
-        {lastStorageError && (
-          <div style={{ fontSize: 10.5, color: "#E8A99B", marginTop: 6, fontFamily: MONO_FONT, wordBreak: "break-word" }}>{lastStorageError}</div>
-        )}
-      </div>
-    );
+  // A refused change is the more serious of the two, so it wins. Its own job card already
+  // offers "Retry save"; this bar just makes sure nobody on the board is left thinking it went through.
+  let title = null, detail = null, btn = "Retry";
+  if (saveIssue) {
+    title = `${saveIssue.plate ? saveIssue.plate + ": " : ""}the last change didn't save`;
+    detail = saveIssue.error;
+    btn = "Reload";
+  } else if (syncState === "failed") {
+    const since = lastSyncedAt ? new Date(lastSyncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : null;
+    title = since ? `Couldn't load the latest — showing the board from ${since}` : "Couldn't load the jobs from the server";
+    detail = syncError;
   }
-  // Idle / synced: nothing to show. The bar only appears when offline, failed or queued.
-  return null;
+  if (!title) return null; // idle / synced: the bar only appears when offline, queued or something failed
+  const plain = plainSyncError(detail);
+  return (
+    <div role="alert" data-testid="sync-bar" data-kind={saveIssue ? "save" : "load"} className="mrcap-fade" style={{ background: "rgba(168,64,47,0.14)", border: `1px solid rgba(168,64,47,0.6)`, borderRadius: 14, padding: "10px 14px", marginBottom: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 12.5, color: COLORS.dangerText, fontWeight: 600 }}>{title}</div>
+          {plain && <div style={{ fontSize: 11.5, color: "#E8A99B", marginTop: 3 }}>{plain}</div>}
+        </div>
+        <button onClick={doRefresh} disabled={refreshing} className="mrcap-press" style={{ fontSize: 12, color: "#fff", background: COLORS.red, border: "none", borderRadius: 10, minHeight: 34, padding: "5px 12px", cursor: "pointer", fontWeight: 700, flexShrink: 0 }}>{refreshing ? "…" : btn}</button>
+      </div>
+      {detail && (
+        <div style={{ fontSize: 10.5, color: "#E8A99B", marginTop: 6, fontFamily: MONO_FONT, wordBreak: "break-word", opacity: 0.8 }}>{detail}</div>
+      )}
+    </div>
+  );
 }
 
 /* ---------------- Simplified board (shop-floor roles) ---------------- */
 // A deliberately different, smaller screen — not a filtered version of
 // the admin board. Only what's assigned to this person, big tap targets,
 // one action per job, nothing to configure or navigate away to.
-function SimplifiedDashboard({ index, session, onOpen, onRefresh, syncState, lastSyncedAt }) {
+function SimplifiedDashboard({ index, session, onOpen, onRefresh, syncState, syncError, saveIssue, lastSyncedAt }) {
   const [tab, setTab] = useState("waiting"); // 'waiting' | 'cleared'
   const myServiceKeys = SERVICES.filter((s) => s.role === session.role).map((s) => s.key);
 
@@ -6709,7 +6870,7 @@ function SimplifiedDashboard({ index, session, onOpen, onRefresh, syncState, las
 
   return (
     <div className="mrcap-view" style={{ padding: "0 18px 90px" }}>
-      <SyncBar syncState={syncState} lastSyncedAt={lastSyncedAt} onRefresh={onRefresh} />
+      <SyncBar syncState={syncState} syncError={syncError} saveIssue={saveIssue} lastSyncedAt={lastSyncedAt} onRefresh={onRefresh} />
 
       <div style={{ padding: "4px 0 16px" }}>
         <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 26, color: COLORS.ink, lineHeight: 1.15 }}>Hi, {session.name}</div>
@@ -7374,7 +7535,7 @@ function OfficeCard({ j, lane, now, team, busy, onOpen, onAssign, onPassQc, onTe
   );
 }
 
-function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onRefresh, syncState, lastSyncedAt, onJobUpdated, onPatch, searchTick = 0, desktop = false, onNewCar }) {
+function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onRefresh, syncState, syncError, saveIssue, lastSyncedAt, onJobUpdated, onPatch, searchTick = 0, desktop = false, onNewCar }) {
   const [toast, setToast] = useState(null);
   const [busyId, setBusyId] = useState(null);
   const [assignId, setAssignId] = useState(null);
@@ -7532,7 +7693,7 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
 
   return (
     <div className="mrcap-view" style={{ padding: desktop ? "0 0 40px" : "0 18px 140px" }}>
-      <SyncBar syncState={syncState} lastSyncedAt={lastSyncedAt} onRefresh={onRefresh} />
+      <SyncBar syncState={syncState} syncError={syncError} saveIssue={saveIssue} lastSyncedAt={lastSyncedAt} onRefresh={onRefresh} />
 
       <div style={{ display: "flex", alignItems: "flex-end", gap: 14, padding: "2px 0 10px", flexWrap: "wrap" }}>
         <div style={{ flex: 1, minWidth: 0 }}>
