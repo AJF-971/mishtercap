@@ -42,7 +42,7 @@ import {
 // invoice_finalized_at dates the revenue; on_hold*/body_type feed the stuck-cars card.
 const JOB_COLUMNS = [
   "id", "customer_id", "plate", "make_model", "customer_name", "customer_phone",
-  "service_types", "treatments", "treatment_prices", "smartech_pieces", "discount_percent",
+  "service_types", "treatments", "treatment_prices", "smartech_pieces", "discount_percent", "treatment_discounts",
   "assigned_to", "assigned_team", "service_started", "service_done", "stage_index",
   "invoice_amount", "invoice_finalized_at", "history", "created_at", "updated_at",
   "on_hold", "on_hold_since", "on_hold_note", "body_type",

@@ -15,7 +15,7 @@
 //   3. Jobs completed, revenue and average ticket are all counted from ONE
 //      group of jobs: the ones "closed" in the period (see closedAt below).
 
-import { computeTotals, paymentSummary } from "./billing.js";
+import { computeTotals, paymentSummary, serviceLineDiscount } from "./billing.js";
 import { scopeKeys } from "./ppfDiagram.js";
 
 export const HOUR = 3600000;
@@ -258,15 +258,16 @@ export function isSmartechJob(row) {
 }
 
 // How a job's invoice amount is split across its service categories: in
-// proportion to the priced treatments picked in each (price x pieces for
-// per-piece treatments - exactly the lines buildInvoiceLineItems prints).
-// Discount applies to every line alike, so it does not change the shares;
-// parts/fees follow the same split. No priced treatments -> even split
-// across the job's services; no services -> "_other".
+// proportion to the priced treatments picked in each, AFTER each line's
+// discount (price x pieces for per-piece treatments, less that line's own
+// discount or the job-wide % - exactly the lines buildInvoiceLineItems
+// prints). Parts/fees follow the same split. No priced treatments -> even
+// split across the job's services; no services -> "_other".
 export function categoryShares(row, services) {
   const types = row.service_types || [];
   const tp = row.treatment_prices || {};
   const pieces = row.smartech_pieces || {};
+  const own = row.treatment_discounts || {};
   const sums = {};
   let total = 0;
   for (const s of services || []) {
@@ -275,7 +276,8 @@ export function categoryShares(row, services) {
       const key = `${s.key}::${name}`;
       const perPiece = !!(s.treatments || []).find((t) => t.name === name)?.perPiece;
       const qty = perPiece ? Math.max(1, Number(pieces[key]) || 1) : 1;
-      const amt = (Number(tp[key]) || 0) * qty;
+      const gross = (Number(tp[key]) || 0) * qty;
+      const amt = gross - serviceLineDiscount(gross, own[key], row.discount_percent).aed;
       if (amt > 0) { sums[s.key] = (sums[s.key] || 0) + amt; total += amt; }
     }
   }

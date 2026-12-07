@@ -18,6 +18,7 @@ import { Cloud, CloudOff, Hourglass, StickyNote, Play, Ban } from "lucide-react"
 import {
   VAT_RATE_DEFAULT, r2, computeTotals, fmtMoney, fmtPct, amountInWords, proformaNumber, receiptNumber, proformaCounterKey,
   PAYMENT_METHODS, CHEQUE_STATUSES, paymentSummary, linesFromInvoiceRows, blankLine, issueProblems, reconcileCsv, formatLongDate,
+  hasOwnDiscount, serviceLineDiscount, jobPctForFinalPrice,
 } from "./billing.js";
 import ReportsDashboard from "./ReportsDashboard.jsx";
 // Admin Dashboard shares the Reports rules (Dubai days, revenue dated by invoice finalization, one job cohort).
@@ -393,6 +394,59 @@ function treatmentPricesSubtotal(treatmentPrices, treatmentQty) {
     const name = key.slice(sep + 2);
     return sum + treatmentLineTotal(serviceKey, name, price, (treatmentQty || {})[key]);
   }, 0);
+}
+
+// THE one place a job's service lines and their money are worked out — the
+// job forms' totals, the job screen, the printed tax invoice, the customer's
+// job-card link, proformas raised from the job and reports all read this, so
+// they can never disagree. Each picked treatment is one line: price x pieces,
+// then its own discount if it has one (job.treatmentDiscounts), otherwise the
+// job-wide discount % (job.discountPercent). See serviceLineDiscount in billing.js.
+function jobServiceLines(job) {
+  const lines = [];
+  const own = job.treatmentDiscounts || {};
+  SERVICES.filter((s) => (job.serviceTypes || []).includes(s.key)).forEach((s) => {
+    ((job.treatments || {})[s.key] || []).forEach((name) => {
+      const priceKey = `${s.key}::${name}`;
+      const price = Number((job.treatmentPrices || {})[priceKey]) || 0;
+      const qty = isPerPieceTreatment(s.key, name) ? Math.max(1, Number((job.smartechPieces || {})[priceKey]) || 1) : 1;
+      const gross = price * qty;
+      const d = serviceLineDiscount(gross, own[priceKey], job.discountPercent);
+      const pct = gross > 0 ? (d.aed / gross) * 100 : (d.own ? 0 : Number(job.discountPercent) || 0);
+      lines.push({
+        priceKey, serviceKey: s.key, name, qty, price, gross,
+        discountAed: d.aed, discountPct: Math.round(pct * 100) / 100, net: gross - d.aed,
+        own: d.own, ownSpec: d.own ? own[priceKey] : null,
+      });
+    });
+  });
+  return lines;
+}
+// Totals over jobServiceLines, plus what the job-wide %/final-price control needs:
+// flexGross = gross of the lines that follow the job-wide %, fixedNet = what the
+// lines with their own discount already come to.
+function jobServicesTotals(job) {
+  const lines = jobServiceLines(job);
+  let gross = 0, net = 0, flexGross = 0, fixedNet = 0, ownCount = 0;
+  for (const l of lines) {
+    gross += l.gross; net += l.net;
+    if (l.own) { fixedNet += l.net; ownCount += 1; } else flexGross += l.gross;
+  }
+  return { lines, gross, net, discount: gross - net, flexGross, fixedNet, ownCount };
+}
+// Parts and fees already carry their own discount % each.
+function jobPartsNet(parts) {
+  return (parts || []).reduce((sum, p) => sum + (Number(p.price) || 0) * (Number(p.qty) || 1) * (1 - (Number(p.discountPercent) || 0) / 100), 0);
+}
+// Drops per-line discounts for treatments that are no longer picked, and empty entries.
+function cleanTreatmentDiscounts(discounts, treatments) {
+  const out = {};
+  for (const [key, spec] of Object.entries(discounts || {})) {
+    if (!hasOwnDiscount(spec)) continue;
+    const sep = key.indexOf("::");
+    if (((treatments || {})[key.slice(0, sep)] || []).includes(key.slice(sep + 2))) out[key] = { type: spec.type === "pct" ? "pct" : "aed", value: Number(spec.value) };
+  }
+  return out;
 }
 
 // One small icon per service category, purely for the dashboard job card's
@@ -1802,7 +1856,7 @@ function rowToJob(r) {
     invoiceFinalizedAt: r.invoice_finalized_at ? new Date(r.invoice_finalized_at).getTime() : null,
     invoiceFinalizedBy: r.invoice_finalized_by || null,
     serviceNotes: r.service_notes || {}, serviceReviewed: r.service_reviewed || {}, treatments: r.treatments || {},
-    treatmentPrices: r.treatment_prices || {}, discountPercent: r.discount_percent || 0, priceHistory: r.price_history || [],
+    treatmentPrices: r.treatment_prices || {}, discountPercent: r.discount_percent || 0, treatmentDiscounts: r.treatment_discounts || {}, priceHistory: r.price_history || [],
     parts: r.parts || [], markupEntries: r.markup_entries || [],
     // Physical DB column is still jobish_purchases (renaming it is real
     // migration churn for zero benefit — it's an internal detail nobody
@@ -1866,7 +1920,7 @@ function jobToRow(job) {
     invoice_finalized_at: job.invoiceFinalizedAt ? new Date(job.invoiceFinalizedAt).toISOString() : null,
     invoice_finalized_by: job.invoiceFinalizedBy || null,
     service_notes: job.serviceNotes || {}, service_reviewed: job.serviceReviewed || {}, treatments: job.treatments || {},
-    treatment_prices: job.treatmentPrices || {}, discount_percent: job.discountPercent || 0, price_history: job.priceHistory || [],
+    treatment_prices: job.treatmentPrices || {}, discount_percent: job.discountPercent || 0, treatment_discounts: cleanTreatmentDiscounts(job.treatmentDiscounts, job.treatments), price_history: job.priceHistory || [],
     parts: job.parts || [], markup_entries: job.markupEntries || [],
     jobish_purchases: job.smartechPurchases || [],
     smartech_flag: !!job.smartechFlag, smartech_description: job.smartechDescription || null,
@@ -2194,19 +2248,17 @@ function numberToWordsAED(n) {
 // two consumers, instead of the same math written twice and risking
 // drift if either copy is ever edited alone.
 function buildInvoiceLineItems(job) {
-  const activeServices = SERVICES.filter((s) => (job.serviceTypes || []).includes(s.key));
   const rows = [];
-  activeServices.forEach((s) => {
-    const picks = (job.treatments || {})[s.key] || [];
-    picks.forEach((name) => {
-      const priceKey = `${s.key}::${name}`;
-      const unitPrice = Number((job.treatmentPrices || {})[priceKey]) || 0;
-      const qty = isPerPieceTreatment(s.key, name) ? Math.max(1, Number((job.smartechPieces || {})[priceKey]) || 1) : 1;
-      const discountPct = job.discountPercent || 0;
-      const excl = unitPrice * qty;
-      const amountExcl = excl * (1 - discountPct / 100);
-      const vatAmount = amountExcl * VAT_RATE;
-      rows.push({ desc: name, qty, price: unitPrice, discount: discountPct, amountExcl, vatAmount, amountIncl: amountExcl + vatAmount });
+  // Each service line with its own discount (or the job-wide %) — see jobServiceLines.
+  // discount is the line's % (an AED discount shows as its % of the line, the way the
+  // shop's proformas print it); discType/discValue keep an AED discount exact for proformas.
+  jobServiceLines(job).forEach((l) => {
+    const amountExcl = l.net;
+    const vatAmount = amountExcl * VAT_RATE;
+    const aedOwn = l.own && l.ownSpec && l.ownSpec.type !== "pct";
+    rows.push({
+      desc: l.name, qty: l.qty, price: l.price, discount: l.discountPct, amountExcl, vatAmount, amountIncl: amountExcl + vatAmount,
+      discType: aedOwn ? "aed" : "pct", discValue: aedOwn ? l.discountAed : l.discountPct,
     });
   });
   (job.parts || []).forEach((p) => {
@@ -5382,7 +5434,12 @@ function PanelDamageMarker({ selectedPanels, onTogglePanel, marks, onMarksChange
 // one sets the same value, matching the shop's real workflow where most
 // discounts are round numbers but not always.
 const DISCOUNT_QUICK_VALUES = [0, 10, 20, 30];
-function DiscountPicker({ value, onChange, subtotal = 0 }) {
+// `subtotal` is the gross of the lines this % applies to. On a job, services
+// with their own discount (see LineDiscountControl) are left out of it and
+// passed as `fixedNet` (what they already come to) + `ownCount`, so "By final
+// price" works out the % for the remaining lines only and the total still
+// lands exactly on the price typed. Quotes pass neither and behave as before.
+function DiscountPicker({ value, onChange, subtotal = 0, fixedNet = 0, ownCount = 0 }) {
   const isQuickValue = DISCOUNT_QUICK_VALUES.includes(value);
   // "Enter final price" mode: the owner sometimes just decides a flat/
   // rounded number for the whole job rather than a percentage — this
@@ -5391,19 +5448,28 @@ function DiscountPicker({ value, onChange, subtotal = 0 }) {
   // still just discountPercent, same as always — this is purely an
   // alternate way to arrive at it.
   const [priceMode, setPriceMode] = useState(false);
-  const currentFinalPrice = subtotal > 0 ? subtotal * (1 - value / 100) : 0;
+  const currentFinalPrice = fixedNet + (subtotal > 0 ? subtotal * (1 - value / 100) : 0);
   const [finalPriceInput, setFinalPriceInput] = useState(() => (currentFinalPrice ? currentFinalPrice.toFixed(0) : ""));
 
   const applyFinalPrice = (raw) => {
     setFinalPriceInput(raw);
     const finalPrice = Number(raw);
     if (!subtotal || !raw || Number.isNaN(finalPrice)) return;
-    const pct = Math.max(0, Math.min(100, (1 - finalPrice / subtotal) * 100));
-    onChange(Math.round(pct * 100) / 100); // 2 decimal places — precise without being silly
+    const pct = jobPctForFinalPrice(finalPrice, subtotal, fixedNet); // 2 decimal places — precise without being silly
+    if (pct !== null) onChange(pct);
   };
+
+  if (ownCount > 0 && !(subtotal > 0)) {
+    return <div data-testid="job-discount-all-own" style={{ fontSize: 11.5, color: COLORS.muted }}>Every service has its own discount — change them on each line above.</div>;
+  }
 
   return (
     <div>
+      {ownCount > 0 && (
+        <div data-testid="job-discount-scope" style={{ fontSize: 11, color: COLORS.muted, marginBottom: 8 }}>
+          For the services without their own discount ({ownCount} {ownCount === 1 ? "line has" : "lines have"} one).
+        </div>
+      )}
       <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
         <button
           onClick={() => setPriceMode(false)}
@@ -5467,6 +5533,55 @@ function DiscountPicker({ value, onChange, subtotal = 0 }) {
         </>
       )}
     </div>
+  );
+}
+
+/* ---------------- One service line's own discount ---------------- */
+// Under each priced service on the job forms. Closed, it's a small "Discount"
+// button (and says when the job-wide % applies instead). Open, it takes an
+// amount in AED (off the whole line) or %, and shows what the line comes to.
+// Clearing it puts the line back on the job-wide %. `spec` is
+// { type: "aed" | "pct", value } or undefined.
+function LineDiscountControl({ priceKey, spec, onChange, gross = 0, jobPct = 0 }) {
+  const [open, setOpen] = useState(() => hasOwnDiscount(spec));
+  const set = hasOwnDiscount(spec);
+  const type = spec && spec.type === "pct" ? "pct" : "aed";
+  const d = serviceLineDiscount(gross, spec, jobPct);
+  const chip = (on) => ({ minHeight: 36, padding: "4px 10px", borderRadius: 9, fontSize: 12, fontWeight: 600, cursor: "pointer", border: `1px solid ${on ? COLORS.gold : COLORS.line}`, background: on ? "rgba(201,162,39,0.15)" : COLORS.panel2, color: on ? COLORS.gold : COLORS.muted });
+  if (!open && !set) {
+    return (
+      <span style={{ display: "flex", alignItems: "center", gap: 8, width: "100%" }}>
+        <button type="button" data-testid={`line-discount-open-${priceKey}`} onClick={() => { setOpen(true); onChange({ type: "aed", value: "" }); }} className="mrcap-press" style={chip(false)}>
+          Discount this line
+        </button>
+        {Number(jobPct) > 0 && gross > 0 && <span style={{ fontSize: 11, color: COLORS.muted }}>job discount {Number(jobPct)}% applies</span>}
+      </span>
+    );
+  }
+  return (
+    <span data-testid={`line-discount-${priceKey}`} style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, width: "100%" }}>
+      <span style={{ fontSize: 11.5, color: COLORS.muted }}>Discount</span>
+      <input
+        type="number" min="0" step="any" inputMode="decimal"
+        aria-label="Discount on this line"
+        data-testid={`line-discount-value-${priceKey}`}
+        value={spec && spec.value !== undefined && spec.value !== null ? spec.value : ""}
+        onChange={(e) => onChange({ type, value: e.target.value })}
+        placeholder="0"
+        style={{ width: 80, minHeight: 36, background: COLORS.paper, border: `1px solid ${set ? COLORS.gold : COLORS.line}`, borderRadius: 9, padding: "4px 8px", fontSize: 13.5, color: COLORS.ink, fontFamily: MONO_FONT, boxSizing: "border-box" }}
+      />
+      {[["aed", "AED"], ["pct", "%"]].map(([k, lab]) => (
+        <button key={k} type="button" data-testid={`line-discount-type-${k}-${priceKey}`} aria-pressed={type === k} onClick={() => onChange({ type: k, value: spec ? spec.value : "" })} className="mrcap-press" style={chip(type === k)}>{lab}</button>
+      ))}
+      <button type="button" aria-label="Remove this line's discount" data-testid={`line-discount-clear-${priceKey}`} onClick={() => { setOpen(false); onChange(undefined); }} className="mrcap-press" style={{ ...chip(false), padding: "4px 8px" }}><X size={14} /></button>
+      {gross > 0 && (
+        <span style={{ fontSize: 12, fontFamily: MONO_FONT, color: set && d.aed > 0 ? COLORS.gold : COLORS.muted, width: "100%" }}>
+          {set
+            ? (d.aed > 0 ? `− AED ${r2(d.aed).toLocaleString()} (${fmtPct((d.aed / gross) * 100)}%) = AED ${r2(gross - d.aed).toLocaleString()}` : "No discount on this line")
+            : (Number(jobPct) > 0 ? `Empty — the job discount ${Number(jobPct)}% applies` : "")}
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -5756,13 +5871,14 @@ export default function GarageApp() {
   const holdRefreshUntilRef = useRef(0);
   const holdRetryRef = useRef(null);
   // The 15 s poll only asks for jobs changed since the last answer (a few rows) instead of
-  // all ~900 with their history; every 8th poll, on focus and on a manual refresh it asks
-  // for the whole list, which is also what notices deleted jobs. Server time only: the
-  // watermark comes from rows the server sent, never from this device's clock.
+  // all ~900 with their history; every 40th poll (10 min), on focus and on a manual refresh
+  // it asks for the whole list, which is also what notices deleted jobs. (It was every 8th
+  // poll, 2 min: that full list grows with every job and was a third of the app's data use.)
+  // Server time only: the watermark comes from rows the server sent, never this device's clock.
   const indexWatermarkRef = useRef(0);
   const pollCountRef = useRef(0);
   const refreshIndex = useCallback(async (opts) => {
-    const wantDelta = !!(opts && opts.delta === true) && indexWatermarkRef.current > 0 && (++pollCountRef.current % 8 !== 0);
+    const wantDelta = !!(opts && opts.delta === true) && indexWatermarkRef.current > 0 && (++pollCountRef.current % 40 !== 0);
     if (!wantDelta) pollCountRef.current = 0;
     if (!wantDelta) setSyncState("syncing");
     const startedAt = Date.now();
@@ -8194,6 +8310,9 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
 
   const [treatmentPrices, setTreatmentPrices] = useState({}); // "serviceKey::treatmentName" -> number
   const [discountPercent, setDiscountPercent] = useState(0);
+  // One service line's own discount, "serviceKey::treatmentName" -> { type: "aed" | "pct", value }.
+  const [treatmentDiscounts, setTreatmentDiscounts] = useState({});
+  const setLineDiscount = (key, spec) => setTreatmentDiscounts((d) => { const n = { ...d }; if (spec) n[key] = spec; else delete n[key]; return n; });
 
   // If customer type is picked (or changed) AFTER a treatment was already
   // ticked, re-fill that treatment's price to match — otherwise a price
@@ -8337,16 +8456,18 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
     loadIntakeDraft(DRAFT_KEY).then((d) => { if (alive) { setPendingDraft(d); setDraftChecked(true); } });
     return () => { alive = false; };
   }, []);
+  // Same maths as the printed invoice (jobServiceLines) — services only; a new job has no parts yet.
+  const svcTotals = jobServicesTotals({ serviceTypes, treatments, treatmentPrices, smartechPieces, discountPercent, treatmentDiscounts });
   const buildDraft = () => {
     const any = plate.trim() || customerName.trim() || customerPhone.trim() || description.trim() || damageNotes.trim() || make.trim() || serviceTypes.length || photos.length || vinPhotos.length || signature;
     if (!any) return null;
     return {
       label: [plate.trim(), customerName.trim()].filter(Boolean).join(" · ") || "Unfinished job card",
-      text: { plate, isVinMode, make, model, modelYear, color, bodyType, customerName, customerPhone, description, damageNotes, priority, location, serviceTypes, treatments, assignedTo, damagePanels, damageMarks, termsAccepted, customerType, treatmentPrices, discountPercent, smartechDescription, smartechPieces, smartechPhotos },
+      text: { plate, isVinMode, make, model, modelYear, color, bodyType, customerName, customerPhone, description, damageNotes, priority, location, serviceTypes, treatments, assignedTo, damagePanels, damageMarks, termsAccepted, customerType, treatmentPrices, discountPercent, treatmentDiscounts, smartechDescription, smartechPieces, smartechPhotos },
       media: { photos, vinPhotos, signature, damageDiagramImage },
     };
   };
-  useDraftAutosave(DRAFT_KEY, draftChecked && !pendingDraft && !createdJob, buildDraft, [plate, isVinMode, make, model, modelYear, color, bodyType, customerName, customerPhone, description, damageNotes, priority, location, serviceTypes, treatments, assignedTo, damagePanels, damageMarks, termsAccepted, customerType, treatmentPrices, discountPercent, smartechDescription, smartechPieces, smartechPhotos, photos, vinPhotos, signature, damageDiagramImage]);
+  useDraftAutosave(DRAFT_KEY, draftChecked && !pendingDraft && !createdJob, buildDraft, [plate, isVinMode, make, model, modelYear, color, bodyType, customerName, customerPhone, description, damageNotes, priority, location, serviceTypes, treatments, assignedTo, damagePanels, damageMarks, termsAccepted, customerType, treatmentPrices, discountPercent, treatmentDiscounts, smartechDescription, smartechPieces, smartechPhotos, photos, vinPhotos, signature, damageDiagramImage]);
   const applyDraft = (d) => {
     const t = d.text || {}, m = d.media || {};
     prevCustomerType.current = t.customerType || null; // restoring a type must not re-price what staff already set
@@ -8358,7 +8479,7 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
     setServiceTypes(t.serviceTypes || []); setTreatments(t.treatments || {}); setAssignedTo(t.assignedTo || {});
     setDamagePanels(t.damagePanels || []); setDamageMarks(t.damageMarks || []);
     setTermsAccepted(!!t.termsAccepted); setCustomerType(t.customerType || null);
-    setTreatmentPrices(t.treatmentPrices || {}); setDiscountPercent(t.discountPercent || 0);
+    setTreatmentPrices(t.treatmentPrices || {}); setDiscountPercent(t.discountPercent || 0); setTreatmentDiscounts(t.treatmentDiscounts || {});
     setSmartechDescription(t.smartechDescription || ""); setSmartechPieces(t.smartechPieces || {}); setSmartechPhotos(t.smartechPhotos || []);
     setPhotos(m.photos || []); setVinPhotos(m.vinPhotos || []); setSignature(m.signature || null); setDamageDiagramImage(m.damageDiagramImage || null);
     setPlateSeed({ value: t.plate || "", vin: !!t.isVinMode, vinPhotos: m.vinPhotos || [] });
@@ -8391,7 +8512,7 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
       description: description.trim(),
       damageNotes: damageNotes.trim(),
       priority, location, serviceTypes, treatments,
-      treatmentPrices, discountPercent, priceHistory: [],
+      treatmentPrices, discountPercent, treatmentDiscounts: cleanTreatmentDiscounts(treatmentDiscounts, treatments), priceHistory: [],
       serviceDone: {},
       assignedTo,
       // Mirrors assignedTo into the Dispatch Board's field at creation
@@ -8617,6 +8738,9 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
                                     {jobRoutesToSmartech([], { [s.key]: [t.name] }) || s.key === "bodyshop" ? <span style={{ color: COLORS.muted, fontFamily: BODY_FONT }}> · goes to Smartech</span> : null}
                                   </span>
                                 )}
+                                {Number(treatmentPrices[priceKey]) > 0 && (
+                                  <LineDiscountControl priceKey={priceKey} spec={treatmentDiscounts[priceKey]} onChange={(spec) => setLineDiscount(priceKey, spec)} gross={treatmentLineTotal(s.key, t.name, treatmentPrices[priceKey], smartechPieces[priceKey])} jobPct={discountPercent} />
+                                )}
                               </div>
                             )}
                           </div>
@@ -8636,15 +8760,21 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
         <div style={{ background: COLORS.panel, border: `1px solid ${COLORS.line}`, borderRadius: 10, padding: 14, marginBottom: 14 }}>
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted, marginBottom: 8 }}>
             <span>Subtotal</span>
-            <span style={{ fontFamily: MONO_FONT, color: COLORS.ink }}>AED {treatmentPricesSubtotal(treatmentPrices, smartechPieces).toLocaleString()}</span>
+            <span style={{ fontFamily: MONO_FONT, color: COLORS.ink }}>AED {Math.round(svcTotals.gross).toLocaleString()}</span>
           </div>
           <div style={{ marginBottom: 4 }}>
-            <DiscountPicker value={discountPercent} onChange={setDiscountPercent} subtotal={treatmentPricesSubtotal(treatmentPrices, smartechPieces)} />
+            <DiscountPicker value={discountPercent} onChange={setDiscountPercent} subtotal={svcTotals.flexGross} fixedNet={svcTotals.fixedNet} ownCount={svcTotals.ownCount} />
           </div>
+          {svcTotals.discount > 0.005 && (
+            <div data-testid="services-discount-total" style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted, marginTop: 8 }}>
+              <span>Discount{svcTotals.ownCount > 0 ? " (line by line)" : ""}</span>
+              <span style={{ fontFamily: MONO_FONT, color: COLORS.ink }}>− AED {Math.round(svcTotals.discount).toLocaleString()}</span>
+            </div>
+          )}
           <div style={{ display: "flex", justifyContent: "space-between", marginTop: 10, paddingTop: 10, borderTop: `1px dashed ${COLORS.line}` }}>
             <span style={{ fontSize: 13.5, fontWeight: 700, color: COLORS.ink }}>Total</span>
             <span style={{ fontFamily: MONO_FONT, fontWeight: 700, fontSize: 16, color: COLORS.gold }}>
-              AED {Math.round(treatmentPricesSubtotal(treatmentPrices, smartechPieces) * (1 - discountPercent / 100)).toLocaleString()}
+              AED {Math.round(svcTotals.net).toLocaleString()}
             </span>
           </div>
         </div>
@@ -8721,7 +8851,7 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
         {Object.keys(treatmentPrices).length > 0 ? (
           <div style={{ display: "flex", flexDirection: "column", flexShrink: 0, minWidth: 0 }}>
             <span style={{ fontSize: 11, color: COLORS.muted }}>Estimate</span>
-            <span style={{ fontFamily: MONO_FONT, fontSize: 16, fontWeight: 600, color: COLORS.gold, whiteSpace: "nowrap" }}>AED {Math.round(treatmentPricesSubtotal(treatmentPrices, smartechPieces) * (1 - discountPercent / 100)).toLocaleString()}</span>
+            <span style={{ fontFamily: MONO_FONT, fontSize: 16, fontWeight: 600, color: COLORS.gold, whiteSpace: "nowrap" }}>AED {Math.round(svcTotals.net).toLocaleString()}</span>
           </div>
         ) : (
           <button onClick={onCancel} className="mrcap-press" style={{ ...secondaryBtnStyle, minHeight: 54, borderRadius: 14, padding: "0 16px", background: COLORS.panel }}>Cancel</button>
@@ -8831,6 +8961,9 @@ function EditJobScreen({ job, session, onSaved, onCancel }) {
   // keys as treatmentPrices, same field the Smartech dashboard reads.
   const [smartechPieces, setSmartechPieces] = useState(job.smartechPieces || {});
   const [discountPercent, setDiscountPercent] = useState(job.discountPercent || 0);
+  // One service line's own discount, "serviceKey::treatmentName" -> { type: "aed" | "pct", value }.
+  const [treatmentDiscounts, setTreatmentDiscounts] = useState(job.treatmentDiscounts || {});
+  const setLineDiscount = (key, spec) => setTreatmentDiscounts((d) => { const n = { ...d }; if (spec) n[key] = spec; else delete n[key]; return n; });
   const [parts, setParts] = useState(job.parts || []);
   const [warrantyExpiry, setWarrantyExpiry] = useState(job.warrantyExpiry || "");
   const [followupDate, setFollowupDate] = useState(job.followupDate || "");
@@ -8856,14 +8989,16 @@ function EditJobScreen({ job, session, onSaved, onCancel }) {
     return () => { alive = false; };
     // eslint-disable-next-line
   }, []);
-  const draftText = () => ({ plate, vehicleDetails, customerName, customerPhone, description, damageNotes, priority, location, serviceTypes, treatments, treatmentPrices, smartechPieces, discountPercent, parts, warrantyExpiry, followupDate, followupNote, damagePanels, damageMarks });
+  // Same maths as the printed invoice (jobServiceLines).
+  const svcTotals = jobServicesTotals({ serviceTypes, treatments, treatmentPrices, smartechPieces, discountPercent, treatmentDiscounts });
+  const draftText = () => ({ plate, vehicleDetails, customerName, customerPhone, description, damageNotes, priority, location, serviceTypes, treatments, treatmentPrices, smartechPieces, discountPercent, treatmentDiscounts, parts, warrantyExpiry, followupDate, followupNote, damagePanels, damageMarks });
   const originalDraftText = useRef(null);
   if (originalDraftText.current === null) originalDraftText.current = JSON.stringify(draftText());
   const buildEditDraft = () => {
     if (JSON.stringify(draftText()) === originalDraftText.current) return { clear: true };
     return { label: [plate.trim(), customerName.trim()].filter(Boolean).join(" · ") || "Edit", text: draftText(), media: {} };
   };
-  useDraftAutosave(DRAFT_KEY, draftChecked && !pendingDraft, buildEditDraft, [plate, vehicleDetails, customerName, customerPhone, description, damageNotes, priority, location, serviceTypes, treatments, treatmentPrices, smartechPieces, discountPercent, parts, warrantyExpiry, followupDate, followupNote, damagePanels, damageMarks]);
+  useDraftAutosave(DRAFT_KEY, draftChecked && !pendingDraft, buildEditDraft, [plate, vehicleDetails, customerName, customerPhone, description, damageNotes, priority, location, serviceTypes, treatments, treatmentPrices, smartechPieces, discountPercent, treatmentDiscounts, parts, warrantyExpiry, followupDate, followupNote, damagePanels, damageMarks]);
   const applyEditDraft = (d) => {
     const t = d.text || {};
     if (t.plate != null) setPlate(t.plate);
@@ -8879,6 +9014,7 @@ function EditJobScreen({ job, session, onSaved, onCancel }) {
     if (t.treatmentPrices) setTreatmentPrices(t.treatmentPrices);
     if (t.smartechPieces) setSmartechPieces(t.smartechPieces);
     if (t.discountPercent != null) setDiscountPercent(t.discountPercent);
+    if (t.treatmentDiscounts) setTreatmentDiscounts(t.treatmentDiscounts);
     if (t.parts) setParts(t.parts);
     if (t.warrantyExpiry != null) setWarrantyExpiry(t.warrantyExpiry);
     if (t.followupDate != null) setFollowupDate(t.followupDate);
@@ -8948,6 +9084,8 @@ function EditJobScreen({ job, session, onSaved, onCancel }) {
     diff("Priority", job.priority, priority);
     diff("Location", job.location, location);
     diff("Discount", `${job.discountPercent || 0}%`, `${discountPercent}%`);
+    const lineDiscText = (dd, tr) => Object.entries(cleanTreatmentDiscounts(dd, tr)).map(([k, s]) => `${k.slice(k.indexOf("::") + 2)} ${s.type === "pct" ? `${s.value}%` : `AED ${s.value}`}`).join(", ");
+    diff("Line discounts", lineDiscText(job.treatmentDiscounts, job.treatments), lineDiscText(treatmentDiscounts, treatments));
     // Every individual treatment price change gets its own logged line —
     // "every price change should be logged: old amount, new amount, who,
     // when" was explicit, so this can't just ride along inside the
@@ -9009,7 +9147,7 @@ function EditJobScreen({ job, session, onSaved, onCancel }) {
       make: make.trim() || null, model: v.model || null, modelYear: Number(v.modelYear) || null, color: v.color || null, bodyType: bodyType || null,
       customerName: customerName.trim(), customerPhone: customerPhone.trim(),
       description: description.trim(), damageNotes: damageNotes.trim(),
-      priority, location, serviceTypes, treatments, treatmentPrices, smartechPieces, discountPercent, parts,
+      priority, location, serviceTypes, treatments, treatmentPrices, smartechPieces, discountPercent, treatmentDiscounts: cleanTreatmentDiscounts(treatmentDiscounts, treatments), parts,
       damagePanels, damageDiagramImage: damageDiagramImage || null,
       // Body Work or "Dent & Paint" added here (not just at intake) should
       // also route the job to Smartech's dashboard — only ever turns this
@@ -9079,7 +9217,7 @@ function EditJobScreen({ job, session, onSaved, onCancel }) {
                           <span style={{ fontSize: 12, color: COLORS.ink }}>{t.name}</span>
                         </button>
                         {picked && (
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 9px 0 30px" }}>
+                          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, padding: "5px 9px 0 30px" }}>
                             <span style={{ fontSize: 10.5, color: COLORS.muted }}>AED</span>
                             <input type="number" value={treatmentPrices[priceKey] ?? ""} onChange={(e) => setTreatmentPrices((p) => ({ ...p, [priceKey]: e.target.value }))} style={{ width: 90, background: COLORS.panel2, border: `1px solid ${COLORS.line}`, borderRadius: 6, padding: "4px 7px", fontSize: 11.5, color: COLORS.gold, fontFamily: MONO_FONT }} />
                             {isPerPieceTreatment(s.key, t.name) && (
@@ -9098,6 +9236,9 @@ function EditJobScreen({ job, session, onSaved, onCancel }) {
                                 </span>
                               </>
                             )}
+                            {Number(treatmentPrices[priceKey]) > 0 && (
+                              <LineDiscountControl priceKey={priceKey} spec={treatmentDiscounts[priceKey]} onChange={(spec) => setLineDiscount(priceKey, spec)} gross={treatmentLineTotal(s.key, t.name, treatmentPrices[priceKey], smartechPieces[priceKey])} jobPct={discountPercent} />
+                            )}
                           </div>
                         )}
                       </div>
@@ -9114,11 +9255,17 @@ function EditJobScreen({ job, session, onSaved, onCancel }) {
       <div style={{ background: COLORS.panel, border: `1px solid ${COLORS.line}`, borderRadius: 10, padding: 14, marginBottom: 14 }}>
         <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted, marginBottom: 8 }}>
           <span>Services subtotal</span>
-          <span style={{ fontFamily: MONO_FONT, color: COLORS.ink }}>AED {treatmentPricesSubtotal(treatmentPrices, smartechPieces).toLocaleString()}</span>
+          <span style={{ fontFamily: MONO_FONT, color: COLORS.ink }}>AED {Math.round(svcTotals.gross).toLocaleString()}</span>
         </div>
         <div style={{ marginBottom: 4 }}>
-          <DiscountPicker value={discountPercent} onChange={setDiscountPercent} subtotal={treatmentPricesSubtotal(treatmentPrices, smartechPieces)} />
+          <DiscountPicker value={discountPercent} onChange={setDiscountPercent} subtotal={svcTotals.flexGross} fixedNet={svcTotals.fixedNet} ownCount={svcTotals.ownCount} />
         </div>
+        {svcTotals.discount > 0.005 && (
+          <div data-testid="services-discount-total" style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted, marginTop: 8 }}>
+            <span>Discount{svcTotals.ownCount > 0 ? " (line by line)" : ""}</span>
+            <span style={{ fontFamily: MONO_FONT, color: COLORS.ink }}>− AED {Math.round(svcTotals.discount).toLocaleString()}</span>
+          </div>
+        )}
         {parts.length > 0 && (
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted, marginTop: 10, paddingTop: 10, borderTop: `1px dashed ${COLORS.line}` }}>
             <span>Parts & fees ({parts.length})</span>
@@ -9131,7 +9278,7 @@ function EditJobScreen({ job, session, onSaved, onCancel }) {
           <span style={{ fontSize: 13.5, fontWeight: 700, color: COLORS.ink }}>Total</span>
           <span style={{ fontFamily: MONO_FONT, fontWeight: 700, fontSize: 16, color: COLORS.gold }}>
             AED {Math.round(
-              treatmentPricesSubtotal(treatmentPrices, smartechPieces) * (1 - discountPercent / 100)
+              svcTotals.net
               + parts.reduce((sum, p) => sum + (Number(p.price) || 0) * (Number(p.qty) || 1) * (1 - (Number(p.discountPercent) || 0) / 100), 0)
             ).toLocaleString()}
           </span>
@@ -10002,13 +10149,15 @@ function JobDetail({ id, initialJob, session, team, onChanged, onBack, canArchiv
           {(job.invoiceAmount || Object.keys(job.treatmentPrices || {}).length > 0 || (job.parts || []).length > 0) && (
             <div style={{ textAlign: "right" }}>
               <div style={{ fontFamily: MONO_FONT, fontWeight: 600, fontSize: 18, color: COLORS.gold }}>
-                AED {job.invoiceAmount || Math.round(
-                  Object.values(job.treatmentPrices || {}).reduce((sum, v) => sum + (Number(v) || 0), 0) * (1 - (job.discountPercent || 0) / 100)
-                  + (job.parts || []).reduce((sum, p) => sum + (Number(p.price) || 0) * (Number(p.qty) || 1) * (1 - (Number(p.discountPercent) || 0) / 100), 0)
-                ).toLocaleString()}
+                {/* Before the invoice is finalized: the same total the invoice would print (services incl. per-piece qty and each line's discount, plus parts). */}
+                AED {job.invoiceAmount || Math.round(jobServicesTotals(job).net + jobPartsNet(job.parts)).toLocaleString()}
               </div>
               {job.invoiceNo && <div style={{ fontSize: 10.5, color: COLORS.muted, marginTop: 1, fontFamily: MONO_FONT }}>{job.invoiceNo}</div>}
-              {!job.invoiceAmount && job.discountPercent > 0 && <div style={{ fontSize: 10.5, color: COLORS.muted, marginTop: 1 }}>{job.discountPercent}% off</div>}
+              {!job.invoiceAmount && (() => {
+                const t = jobServicesTotals(job);
+                if (!(t.discount > 0.005)) return null;
+                return <div data-testid="job-discount-label" style={{ fontSize: 10.5, color: COLORS.muted, marginTop: 1 }}>{t.ownCount > 0 ? `AED ${Math.round(t.discount).toLocaleString()} off` : `${job.discountPercent}% off`}</div>;
+              })()}
             </div>
           )}
         </div>
@@ -16467,8 +16616,18 @@ function playUpdateChime() {
 // Fetches only progress-update history entries newer than sinceMs,
 // across every job — deliberately lightweight (no photos/diagram, just
 // id/plate/model/history) since this polls frequently on every screen.
+// It asks only for jobs touched since then (every update write stamps
+// updated_at), not the 60 latest jobs with full history every 15 s, which
+// was the app's single biggest data cost. The 10-minute overlap covers
+// devices whose clocks disagree; the 2-day cap keeps a badge that has not
+// been opened for days from pulling every job again on each poll.
+const UPDATES_CLOCK_OVERLAP_MS = 10 * 60 * 1000;
+const UPDATES_MAX_LOOKBACK_MS = 2 * 24 * 60 * 60 * 1000;
 async function loadRecentUpdates(sinceMs) {
-  const { ok, data } = await sbFetch("jobs?select=id,plate,make_model,customer_name,history&order=updated_at.desc&limit=60");
+  const now = Date.now();
+  const from = Math.max(Number(sinceMs) || now, now - UPDATES_MAX_LOOKBACK_MS) - UPDATES_CLOCK_OVERLAP_MS;
+  const sinceIso = encodeURIComponent(new Date(from).toISOString());
+  const { ok, data } = await sbFetch(`jobs?select=id,plate,make_model,customer_name,history&updated_at=gte.${sinceIso}&order=updated_at.desc&limit=60`);
   if (!ok || !data) return [];
   const updates = [];
   for (const r of data) {

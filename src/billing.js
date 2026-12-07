@@ -139,17 +139,54 @@ export function paymentSummary(totalIncl, payments) {
   return { collected, balance, status, pendingCheques: r2(pendingCheques), returnedCheques: r2(returnedCheques) };
 }
 
+// ---- Job service lines: one discount per line --------------------------------
+// A job's services can each carry their own discount (job.treatmentDiscounts,
+// keyed "serviceKey::treatment", { type: "aed" | "pct", value }). A line with
+// its own discount uses exactly that; every other line uses the job-wide
+// discount % (job.discountPercent), as before. An own discount of 0 means
+// "no discount on this line", even when the rest of the job has one.
+
+// True when a stored per-line discount is actually set (a typed number).
+export function hasOwnDiscount(spec) {
+  return !!spec && spec.value !== "" && spec.value !== null && spec.value !== undefined && Number.isFinite(Number(spec.value));
+}
+
+// AED off one line, given its gross (price x qty), its own discount (or none)
+// and the job-wide %. Never below 0 or above the line itself.
+export function serviceLineDiscount(gross, spec, jobPct) {
+  const g = Math.max(0, num(gross));
+  if (hasOwnDiscount(spec)) {
+    const v = Math.max(0, Number(spec.value));
+    const aed = spec.type === "pct" ? g * Math.min(v, 100) / 100 : Math.min(v, g);
+    return { aed, own: true };
+  }
+  const pct = Math.min(Math.max(num(jobPct), 0), 100);
+  return { aed: g * pct / 100, own: false };
+}
+
+// The job-wide % that makes the whole services total come to `finalPrice`,
+// when `fixedNet` is already decided by lines with their own discount and
+// `flexGross` is the gross of the lines that follow the job-wide %.
+// null when there is nothing left to discount (every line has its own).
+export function jobPctForFinalPrice(finalPrice, flexGross, fixedNet) {
+  const flex = num(flexGross);
+  if (!(flex > 0)) return null;
+  const pct = (1 - (num(finalPrice) - num(fixedNet)) / flex) * 100;
+  return Math.round(Math.max(0, Math.min(100, pct)) * 100) / 100;
+}
+
 // Builds proforma lines from the same rows the tax invoice uses
-// (buildInvoiceLineItems in GarageApp.jsx). A job-level discount percentage
-// carries over as a percentage on every line.
+// (buildInvoiceLineItems in GarageApp.jsx). Each line keeps its own discount:
+// an AED discount stays AED (so the proforma shows the exact same money off),
+// anything else carries over as that line's percentage.
 export function linesFromInvoiceRows(rows) {
   return (rows || []).map((r) => ({
     desc: r.desc,
     qty: r.qty || 1,
     uom: "Pcs",
     price: r2(r.price),
-    discType: "pct",
-    discValue: num(r.discount),
+    discType: r.discType === "aed" ? "aed" : "pct",
+    discValue: r.discType === "aed" ? r2(num(r.discValue)) : num(r.discount),
   }));
 }
 
