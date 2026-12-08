@@ -13,7 +13,7 @@ import React, { useState, useEffect, useCallback } from "react";
 import { Phone, MessageCircle, Download, AlertCircle } from "lucide-react";
 import { COLORS, FONT_IMPORT, DISPLAY_FONT, MONO_FONT, BODY_FONT, RADIUS, FONT_SIZE, TAP, SHOP_CONTACT } from "./theme.js";
 import { SUPABASE_URL, SUPABASE_KEY } from "./supabaseConfig.js";
-import { formatLongDate, VAT_RATE_DEFAULT } from "./billing.js";
+import { formatLongDate, VAT_RATE_DEFAULT, serviceLineDiscount } from "./billing.js";
 
 const JOB_APPROVAL_URL = `${SUPABASE_URL}/functions/v1/job-approval`;
 
@@ -312,7 +312,7 @@ function PublicQuoteView({ quoteId }) {
     const q = r.quote;
     setQuote({
       plate: q.plate, makeModel: q.make_model, serviceTypes: q.service_types || [], treatments: q.treatments || {},
-      treatmentPrices: q.treatment_prices || {}, discountPercent: q.discount_percent || 0, parts: q.parts || [], status: q.status || "draft",
+      treatmentPrices: q.treatment_prices || {}, discountPercent: q.discount_percent || 0, treatmentDiscounts: q.treatment_discounts || {}, parts: q.parts || [], status: q.status || "draft",
     });
     setStatus("ok");
   }, [quoteId]);
@@ -325,8 +325,14 @@ function PublicQuoteView({ quoteId }) {
   const activeServices = quote.serviceTypes.map((key) => ({ key, label: SERVICE_LABELS[key] || key }));
   const partLine = (p) => (Number(p.price) || 0) * (Number(p.qty) || 1) * (1 - (Number(p.discountPercent) || 0) / 100);
   const partsTotal = (quote.parts || []).reduce((sum, p) => sum + partLine(p), 0);
-  const servicesSubtotal = Object.values(quote.treatmentPrices || {}).reduce((sum, v) => sum + (Number(v) || 0), 0);
-  const subtotal = servicesSubtotal * (1 - (quote.discountPercent || 0) / 100) + partsTotal;
+  // Same sum as quoteTotals in GarageApp.jsx: each picked treatment takes its own
+  // discount if it has one, otherwise the quote-wide %.
+  let servicesNet = 0;
+  quote.serviceTypes.forEach((key) => ((quote.treatments || {})[key] || []).forEach((name) => {
+    const gross = Number((quote.treatmentPrices || {})[`${key}::${name}`]) || 0;
+    servicesNet += gross - serviceLineDiscount(gross, (quote.treatmentDiscounts || {})[`${key}::${name}`], quote.discountPercent).aed;
+  }));
+  const subtotal = servicesNet + partsTotal;
   const vat = subtotal * VAT_RATE_DEFAULT;
   const total = subtotal + vat;
   const isAccepted = quote.status === "accepted";

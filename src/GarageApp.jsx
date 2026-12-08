@@ -438,6 +438,15 @@ function jobServicesTotals(job) {
 function jobPartsNet(parts) {
   return (parts || []).reduce((sum, p) => sum + (Number(p.price) || 0) * (Number(p.qty) || 1) * (1 - (Number(p.discountPercent) || 0) / 100), 0);
 }
+// A quotation's money, worked out exactly like a job's (jobServiceLines): each
+// service line takes its own discount if it has one (quote.treatmentDiscounts),
+// otherwise the quote-wide %. Quote forms, the quote screen, its PDF and the
+// WhatsApp message all read this; publicPages.jsx repeats the same sum.
+function quoteTotals(quote) {
+  const svc = jobServicesTotals({ serviceTypes: quote.serviceTypes, treatments: quote.treatments, treatmentPrices: quote.treatmentPrices, discountPercent: quote.discountPercent, treatmentDiscounts: quote.treatmentDiscounts });
+  const partsNet = jobPartsNet(quote.parts);
+  return { ...svc, partsNet, total: svc.net + partsNet };
+}
 // Drops per-line discounts for treatments that are no longer picked, and empty entries.
 function cleanTreatmentDiscounts(discounts, treatments) {
   const out = {};
@@ -3012,7 +3021,9 @@ function generateQuotePDF(quote) {
   y += 20;
 
   const activeServices = SERVICES.filter((s) => (quote.serviceTypes || []).includes(s.key));
-  let total = 0;
+  const qt = quoteTotals(quote);
+  const lineByKey = Object.fromEntries(qt.lines.map((l) => [l.priceKey, l]));
+  const total = qt.gross;
   activeServices.forEach((s) => {
     doc.setFont("helvetica", "bold"); doc.setFontSize(10); doc.setTextColor(20);
     doc.text(s.label, margin, y);
@@ -3023,7 +3034,15 @@ function generateQuotePDF(quote) {
       const price = (quote.treatmentPrices || {})[`${s.key}::${name}`];
       doc.setFont("helvetica", "normal"); doc.setFontSize(9.5); doc.setTextColor(40);
       doc.text(`•  ${name}`, margin + 10, y);
-      if (price) { doc.text(`AED ${Number(price).toLocaleString()}`, pageW - margin, y, { align: "right" }); total += Number(price) || 0; }
+      if (price) doc.text(`AED ${Number(price).toLocaleString()}`, pageW - margin, y, { align: "right" });
+      // A line with its own discount shows it right under the line (the quote-wide % is in the totals).
+      const l = lineByKey[`${s.key}::${name}`];
+      if (l && l.own && l.discountAed > 0.005) {
+        y += 12;
+        doc.setFontSize(8.5); doc.setTextColor(110);
+        doc.text(`Discount AED ${Math.round(l.discountAed).toLocaleString()} (${l.discountPct}%)`, margin + 22, y);
+        doc.text(`- AED ${Math.round(l.discountAed).toLocaleString()}`, pageW - margin, y, { align: "right" });
+      }
     });
     y += 16;
   });
@@ -3057,16 +3076,16 @@ function generateQuotePDF(quote) {
     y += 8;
   }
 
-  const grandTotal = total * (1 - (quote.discountPercent || 0) / 100) + partsTotal;
+  const grandTotal = qt.net + partsTotal;
   if (total > 0 || partsTotal > 0) {
     doc.setDrawColor(180); doc.line(margin, y, pageW - margin, y);
     y += 18;
     const discount = quote.discountPercent || 0;
-    if (discount > 0 && total > 0) {
+    if (qt.discount > 0.005 && total > 0) {
       doc.setFont("helvetica", "normal"); doc.setFontSize(9.5); doc.setTextColor(80);
       doc.text("Services Subtotal", margin, y); doc.text(`AED ${total.toLocaleString()}`, pageW - margin, y, { align: "right" });
       y += 14;
-      doc.text(`Discount (${discount}%)`, margin, y); doc.text(`- AED ${Math.round(total * discount / 100).toLocaleString()}`, pageW - margin, y, { align: "right" });
+      doc.text(qt.ownCount > 0 ? "Discount (line by line)" : `Discount (${discount}%)`, margin, y); doc.text(`- AED ${Math.round(qt.discount).toLocaleString()}`, pageW - margin, y, { align: "right" });
       y += 16;
     }
     if (partsTotal > 0) {
@@ -3264,7 +3283,7 @@ function rowToQuote(r) {
     plate: r.plate, makeModel: r.make_model, customerName: r.customer_name, customerPhone: r.customer_phone,
     description: r.description,
     serviceTypes: r.service_types || [], treatments: r.treatments || {}, treatmentPrices: r.treatment_prices || {},
-    discountPercent: r.discount_percent || 0, parts: r.parts || [],
+    discountPercent: r.discount_percent || 0, treatmentDiscounts: r.treatment_discounts || {}, parts: r.parts || [],
     status: r.status || "draft", convertedJobId: r.converted_job_id,
     customerNotify: r.customer_notify || {},
     acceptedAt: r.accepted_at ? new Date(r.accepted_at).getTime() : null,
@@ -3277,7 +3296,7 @@ function quoteToRow(q) {
     plate: q.plate || null, make_model: q.makeModel, customer_name: q.customerName, customer_phone: q.customerPhone,
     description: q.description,
     service_types: q.serviceTypes || [], treatments: q.treatments || {}, treatment_prices: q.treatmentPrices || {},
-    discount_percent: q.discountPercent || 0, parts: q.parts || [],
+    discount_percent: q.discountPercent || 0, treatment_discounts: cleanTreatmentDiscounts(q.treatmentDiscounts, q.treatments), parts: q.parts || [],
     status: q.status || "draft", converted_job_id: q.convertedJobId || null,
     customer_notify: q.customerNotify || {},
     accepted_at: q.acceptedAt ? new Date(q.acceptedAt).toISOString() : null,
@@ -3335,7 +3354,7 @@ async function convertQuoteToJob(quote, session) {
     description: quote.description || "", damageNotes: "",
     priority: "Medium", location: BASE_LOCATIONS[0],
     serviceTypes: quote.serviceTypes, treatments: quote.treatments,
-    treatmentPrices: quote.treatmentPrices, discountPercent: quote.discountPercent, parts: quote.parts || [],
+    treatmentPrices: quote.treatmentPrices, discountPercent: quote.discountPercent, treatmentDiscounts: cleanTreatmentDiscounts(quote.treatmentDiscounts, quote.treatments), parts: quote.parts || [],
     serviceDone, assignedTo: {}, 
     photos: { intake: [], parts_removal: [], service: {} },
     startTime: null, stopTime: null, invoiceAmount: "",
@@ -5439,7 +5458,7 @@ const DISCOUNT_QUICK_VALUES = [0, 10, 20, 30];
 // with their own discount (see LineDiscountControl) are left out of it and
 // passed as `fixedNet` (what they already come to) + `ownCount`, so "By final
 // price" works out the % for the remaining lines only and the total still
-// lands exactly on the price typed. Quotes pass neither and behave as before.
+// lands exactly on the price typed. Quotes do the same (see quoteTotals).
 function DiscountPicker({ value, onChange, subtotal = 0, fixedNet = 0, ownCount = 0 }) {
   const isQuickValue = DISCOUNT_QUICK_VALUES.includes(value);
   // "Enter final price" mode: the owner sometimes just decides a flat/
@@ -8009,6 +8028,8 @@ function NewQuoteForm({ session, onCreated, onCancel }) {
   const [treatments, setTreatments] = useState({});
   const [treatmentPrices, setTreatmentPrices] = useState({});
   const [discountPercent, setDiscountPercent] = useState(0);
+  const [treatmentDiscounts, setTreatmentDiscounts] = useState({});
+  const setLineDiscount = (key, spec) => setTreatmentDiscounts((d) => { const n = { ...d }; if (spec) n[key] = spec; else delete n[key]; return n; });
   const [parts, setParts] = useState([]);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(false);
@@ -8038,7 +8059,7 @@ function NewQuoteForm({ session, onCreated, onCancel }) {
       plate: plate.trim().toUpperCase(), makeModel: makeModel.trim(),
       customerName: customerName.trim(), customerPhone: customerPhone.trim(),
       description: description.trim(),
-      serviceTypes, treatments, treatmentPrices, discountPercent, parts,
+      serviceTypes, treatments, treatmentPrices, discountPercent, treatmentDiscounts: cleanTreatmentDiscounts(treatmentDiscounts, treatments), parts,
       status: "draft", convertedJobId: null,
       createdAt: now, updatedAt: now, createdBy: session.name,
     };
@@ -8047,6 +8068,8 @@ function NewQuoteForm({ session, onCreated, onCancel }) {
     if (!result.ok || !result.quote.id) { setSaveError(true); return; }
     onCreated(result.quote);
   };
+
+  const totals = quoteTotals({ serviceTypes, treatments, treatmentPrices, discountPercent, treatmentDiscounts, parts });
 
   return (
     <div className="mrcap-view" style={{ padding: "4px 18px 30px" }}>
@@ -8100,6 +8123,11 @@ function NewQuoteForm({ session, onCreated, onCancel }) {
                                 <span style={{ fontSize: 10, color: COLORS.gold }}>per piece — enter the unit price, not the total (quotes don't have a pieces picker yet)</span>
                               )}
                             </div>
+                            {Number(treatmentPrices[priceKey]) > 0 && (
+                              <div style={{ marginTop: 6 }}>
+                                <LineDiscountControl priceKey={priceKey} spec={treatmentDiscounts[priceKey]} onChange={(spec) => setLineDiscount(priceKey, spec)} gross={Number(treatmentPrices[priceKey]) || 0} jobPct={discountPercent} />
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -8121,11 +8149,17 @@ function NewQuoteForm({ session, onCreated, onCancel }) {
         <div style={{ background: COLORS.panel, border: `1px solid ${COLORS.line}`, borderRadius: 10, padding: 14, marginBottom: 14 }}>
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted, marginBottom: 8 }}>
             <span>Services Subtotal</span>
-            <span style={{ fontFamily: MONO_FONT, color: COLORS.ink }}>AED {Object.values(treatmentPrices).reduce((sum, v) => sum + (Number(v) || 0), 0).toLocaleString()}</span>
+            <span style={{ fontFamily: MONO_FONT, color: COLORS.ink }}>AED {Math.round(totals.gross).toLocaleString()}</span>
           </div>
           <div style={{ marginBottom: 4 }}>
-            <DiscountPicker value={discountPercent} onChange={setDiscountPercent} subtotal={Object.values(treatmentPrices).reduce((sum, v) => sum + (Number(v) || 0), 0)} />
+            <DiscountPicker value={discountPercent} onChange={setDiscountPercent} subtotal={totals.flexGross} fixedNet={totals.fixedNet} ownCount={totals.ownCount} />
           </div>
+          {totals.discount > 0.005 && (
+            <div data-testid="quote-discount-total" style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted, marginTop: 8 }}>
+              <span>Discount{totals.ownCount > 0 ? " (line by line)" : ""}</span>
+              <span style={{ fontFamily: MONO_FONT, color: COLORS.ink }}>− AED {Math.round(totals.discount).toLocaleString()}</span>
+            </div>
+          )}
           {parts.length > 0 && (
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted, marginTop: 8 }}>
               <span>Parts & Fees</span>
@@ -8135,10 +8169,7 @@ function NewQuoteForm({ session, onCreated, onCancel }) {
           <div style={{ display: "flex", justifyContent: "space-between", marginTop: 10, paddingTop: 10, borderTop: `1px dashed ${COLORS.line}` }}>
             <span style={{ fontSize: 13.5, fontWeight: 700, color: COLORS.ink }}>Estimated Total</span>
             <span style={{ fontFamily: MONO_FONT, fontWeight: 700, fontSize: 16, color: COLORS.gold }}>
-              AED {Math.round(
-                Object.values(treatmentPrices).reduce((sum, v) => sum + (Number(v) || 0), 0) * (1 - discountPercent / 100)
-                + parts.reduce((sum, p) => sum + (Number(p.price) || 0) * (Number(p.qty) || 1) * (1 - (Number(p.discountPercent) || 0) / 100), 0)
-              ).toLocaleString()}
+              AED {Math.round(totals.total).toLocaleString()}
             </span>
           </div>
         </div>
@@ -13136,6 +13167,8 @@ function EditQuoteScreen({ quote, session, onSaved, onCancel }) {
   const [treatments, setTreatments] = useState(quote.treatments || {});
   const [treatmentPrices, setTreatmentPrices] = useState(quote.treatmentPrices || {});
   const [discountPercent, setDiscountPercent] = useState(quote.discountPercent || 0);
+  const [treatmentDiscounts, setTreatmentDiscounts] = useState(quote.treatmentDiscounts || {});
+  const setLineDiscount = (key, spec) => setTreatmentDiscounts((d) => { const n = { ...d }; if (spec) n[key] = spec; else delete n[key]; return n; });
   const [parts, setParts] = useState(quote.parts || []);
   const [saving, setSaving] = useState(false);
 
@@ -13173,13 +13206,15 @@ function EditQuoteScreen({ quote, session, onSaved, onCancel }) {
       plate: plate.trim().toUpperCase(), makeModel: makeModel.trim(),
       customerName: customerName.trim(), customerPhone: customerPhone.trim(),
       description: description.trim(),
-      serviceTypes, treatments, treatmentPrices, discountPercent, parts,
+      serviceTypes, treatments, treatmentPrices, discountPercent, treatmentDiscounts: cleanTreatmentDiscounts(treatmentDiscounts, treatments), parts,
       updatedAt: Date.now(),
     };
     const ok = await saveQuote(updated);
     setSaving(false);
     onSaved(updated, ok);
   };
+
+  const totals = quoteTotals({ serviceTypes, treatments, treatmentPrices, discountPercent, treatmentDiscounts, parts });
 
   return (
     <div className="mrcap-view" style={{ padding: "0 18px 30px" }}>
@@ -13224,6 +13259,11 @@ function EditQuoteScreen({ quote, session, onSaved, onCancel }) {
                                 <span style={{ fontSize: 10, color: COLORS.gold }}>per piece — enter the unit price, not the total (quotes don't have a pieces picker yet)</span>
                               )}
                             </div>
+                            {Number(treatmentPrices[priceKey]) > 0 && (
+                              <div style={{ marginTop: 6 }}>
+                                <LineDiscountControl priceKey={priceKey} spec={treatmentDiscounts[priceKey]} onChange={(spec) => setLineDiscount(priceKey, spec)} gross={Number(treatmentPrices[priceKey]) || 0} jobPct={discountPercent} />
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -13244,11 +13284,17 @@ function EditQuoteScreen({ quote, session, onSaved, onCancel }) {
       <div style={{ background: COLORS.panel, border: `1px solid ${COLORS.line}`, borderRadius: 10, padding: 14, marginBottom: 14 }}>
         <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted, marginBottom: 8 }}>
           <span>Services Subtotal</span>
-          <span style={{ fontFamily: MONO_FONT, color: COLORS.ink }}>AED {Object.values(treatmentPrices).reduce((sum, v) => sum + (Number(v) || 0), 0).toLocaleString()}</span>
+          <span style={{ fontFamily: MONO_FONT, color: COLORS.ink }}>AED {Math.round(totals.gross).toLocaleString()}</span>
         </div>
         <div style={{ marginBottom: 4 }}>
-          <DiscountPicker value={discountPercent} onChange={setDiscountPercent} subtotal={Object.values(treatmentPrices).reduce((sum, v) => sum + (Number(v) || 0), 0)} />
+          <DiscountPicker value={discountPercent} onChange={setDiscountPercent} subtotal={totals.flexGross} fixedNet={totals.fixedNet} ownCount={totals.ownCount} />
         </div>
+        {totals.discount > 0.005 && (
+          <div data-testid="quote-discount-total" style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted, marginTop: 8 }}>
+            <span>Discount{totals.ownCount > 0 ? " (line by line)" : ""}</span>
+            <span style={{ fontFamily: MONO_FONT, color: COLORS.ink }}>− AED {Math.round(totals.discount).toLocaleString()}</span>
+          </div>
+        )}
         {parts.length > 0 && (
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: COLORS.muted, marginTop: 8 }}>
             <span>Parts & Fees</span>
@@ -13258,10 +13304,7 @@ function EditQuoteScreen({ quote, session, onSaved, onCancel }) {
         <div style={{ display: "flex", justifyContent: "space-between", marginTop: 10, paddingTop: 10, borderTop: `1px dashed ${COLORS.line}` }}>
           <span style={{ fontSize: 13.5, fontWeight: 700, color: COLORS.ink }}>Estimated Total</span>
           <span style={{ fontFamily: MONO_FONT, fontWeight: 700, fontSize: 16, color: COLORS.gold }}>
-            AED {Math.round(
-              Object.values(treatmentPrices).reduce((sum, v) => sum + (Number(v) || 0), 0) * (1 - discountPercent / 100)
-              + parts.reduce((sum, p) => sum + (Number(p.price) || 0) * (Number(p.qty) || 1) * (1 - (Number(p.discountPercent) || 0) / 100), 0)
-            ).toLocaleString()}
+            AED {Math.round(totals.total).toLocaleString()}
           </span>
         </div>
       </div>
@@ -13353,8 +13396,8 @@ function QuoteDetail({ id, session, team, onBack, onConverted }) {
   }
 
   const activeServices = SERVICES.filter((s) => quote.serviceTypes.includes(s.key));
-  const partsTotal = (quote.parts || []).reduce((sum, p) => sum + (Number(p.price) || 0) * (Number(p.qty) || 1) * (1 - (Number(p.discountPercent) || 0) / 100), 0);
-  const total = Object.values(quote.treatmentPrices || {}).reduce((sum, v) => sum + (Number(v) || 0), 0) * (1 - (quote.discountPercent || 0) / 100) + partsTotal;
+  const totals = quoteTotals(quote);
+  const total = totals.total;
 
   return (
     <div className="mrcap-view" style={{ padding: "0 18px 34px" }}>
@@ -13368,6 +13411,9 @@ function QuoteDetail({ id, session, team, onBack, onConverted }) {
         </div>
         {total > 0 && (
           <div style={{ marginTop: 12, fontFamily: MONO_FONT, fontWeight: 700, fontSize: 18, color: COLORS.gold }}>AED {Math.round(total).toLocaleString()}</div>
+        )}
+        {totals.discount > 0.005 && (
+          <div data-testid="quote-off" style={{ fontSize: 11.5, color: COLORS.muted, marginTop: 2 }}>AED {Math.round(totals.discount).toLocaleString()} off</div>
         )}
         {quote.acceptedAt && (
           <div style={{ fontSize: 11, color: COLORS.muted, marginTop: 4 }}>Marked accepted {new Date(quote.acceptedAt).toLocaleString()}</div>
@@ -13436,7 +13482,12 @@ function QuoteDetail({ id, session, team, onBack, onConverted }) {
             {activeServices.map((s) => (
               <div key={s.key} style={{ background: COLORS.panel, border: `1px solid ${COLORS.line}`, borderRadius: 8, padding: "9px 11px" }}>
                 <div style={{ fontSize: 12.5, fontWeight: 600, color: COLORS.ink }}>{s.label}</div>
-                <div style={{ fontSize: 11, color: COLORS.muted, marginTop: 2 }}>{(quote.treatments[s.key] || []).join(", ")}</div>
+                {totals.lines.filter((l) => l.serviceKey === s.key).map((l) => (
+                  <div key={l.priceKey} data-testid={`quote-line-${l.priceKey}`} style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: 11.5, color: COLORS.muted, marginTop: 3 }}>
+                    <span>{l.name}{l.discountAed > 0.005 ? ` · AED ${Math.round(l.discountAed).toLocaleString()} off${l.own ? "" : ` (${l.discountPct}%)`}` : ""}</span>
+                    {l.gross > 0 && <span style={{ fontFamily: MONO_FONT, color: COLORS.ink, whiteSpace: "nowrap" }}>AED {Math.round(l.net).toLocaleString()}</span>}
+                  </div>
+                ))}
               </div>
             ))}
           </div>
