@@ -4490,6 +4490,7 @@ function DesktopShell({ session, team, view, setView, onLogout, canArchive, chil
           {navItem("customers", "Customers", Users, () => setView("customers"), hasPermission(session, team, "customers"))}
           {navItem("reports", "Reports", BarChart3, () => setView("reports"), hasPermission(session, team, "reports"))}
           {navItem("billing", "Billing", Receipt, () => setView("billing"), canUseBilling(session, team))}
+          {navItem("quotes", "Quotations", FileText, () => setView("quotes"), hasPermission(session, team, "quotations"))}
           {navItem("team", "Team", ShieldCheck, () => setView("team"), (hasPermission(session, team, "team") || canRemoveAccess(session)))}
           {navItem("archive", "Archive", Archive, () => setView("archive"), canArchive)}
           {navItem("import", "Import Data", Upload, () => setView("import"), hasPermission(session, team, "import"))}
@@ -5748,6 +5749,7 @@ function moreEntries(session, team, canArchive) {
   const e = [];
   if (hasPermission(session, team, "reports")) e.push({ key: "reports", label: "Reports", Icon: BarChart3 });
   if (canUseBilling(session, team)) e.push({ key: "billing", label: "Billing", Icon: Receipt });
+  if (hasPermission(session, team, "quotations")) e.push({ key: "quotes", label: "Quotations", Icon: FileText });
   if ((hasPermission(session, team, "team") || canRemoveAccess(session))) e.push({ key: "team", label: "Team", Icon: ShieldCheck });
   if (hasPermission(session, team, "customers")) e.push({ key: "customers", label: "Customers", Icon: Users });
   e.push({ key: "dispatch", label: "Dispatch Board", Icon: ListChecks });
