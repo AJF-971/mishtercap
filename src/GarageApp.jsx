@@ -6239,6 +6239,7 @@ export default function GarageApp() {
       <LiveUpdateBroadcaster onOpenJob={(id) => openJob(id)} />
       {canUseSmartechChat(session) && <SmartechChatBroadcaster session={session} onOpen={() => setView("liveupdates")} />}
       {canSeeLiveUpdates(session) && view !== "liveupdates" && view !== "smartechchat" && <InternalUpdatesWidget topRight={phoneBar} team={team} session={session} index={index} onOpenJob={(id) => openJob(id)} />}
+      {view === "list" && !isSimplifiedRole(session) && hasPermission(session, team, "newJob") && <WaStrip onOpen={() => setView("new")} />}
       {view === "list" && (
         isSimplifiedRole(session)
           ? <SimplifiedDashboard index={index} session={session} onOpen={openJob} onRefresh={retrySync} syncState={syncState} syncError={syncError} saveIssue={saveIssue} lastSyncedAt={lastSyncedAt} />
@@ -8257,6 +8258,78 @@ function ParkVehicleForm({ session, onCreated, onCancel }) {
   );
 }
 
+/* Cars posted in the staff WhatsApp group that aren't in the app yet. The
+   bot on the office laptop fills wa_drafts; nothing becomes a job until
+   someone taps Add, checks the form and saves it. */
+async function fetchWaDrafts() {
+  // whole days, so the offline cache keeps one entry instead of one a minute
+  const since = new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10);
+  const { ok, data } = await sbFetch(`wa_drafts?status=eq.new&posted_at=gte.${since}&select=id,posted_at,caption,customer,phone,work,services,vin,vin_sure,make&order=posted_at.desc&limit=30`);
+  if (!ok || !data || !data.length) return [];
+  const jobs = await sbFetch(`jobs?created_at=gte.${since}&select=plate,customer_name,created_at`);
+  const rows = jobs.ok && jobs.data ? jobs.data : [];
+  const clean = (v) => String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return data
+    // already typed in by hand: the plate is the last 8 of the chassis number.
+    // Without a chassis number only the name can hint (a dealer brings many cars, so only then)
+    .filter((d) => !(d.vin && rows.some((j) => clean(j.plate) === d.vin.slice(-8))))
+    .map((d) => ({ ...d, maybeAdded: !d.vin && !!d.customer && rows.some((j) => clean(j.customer_name) === clean(d.customer) && j.created_at >= d.posted_at) }));
+}
+
+const setWaDraftStatus = (id, status) => sbFetch(`wa_drafts?id=eq.${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ status }) });
+
+function useWaDrafts(active) {
+  const [drafts, setDrafts] = useState([]);
+  useEffect(() => {
+    if (!active) return undefined;
+    let alive = true;
+    const load = () => fetchWaDrafts().then((d) => { if (alive) setDrafts(d); });
+    load();
+    const t = setInterval(() => { if (document.visibilityState === "visible") load(); }, 180000);
+    return () => { alive = false; clearInterval(t); };
+  }, [active]);
+  const drop = (id) => { setDrafts((d) => d.filter((x) => x.id !== id)); setWaDraftStatus(id, "dismissed"); };
+  return [drafts, drop];
+}
+
+function WaDraftList({ onUse }) {
+  const [drafts, drop] = useWaDrafts(true);
+  if (!drafts.length) return null;
+  return (
+    <div role="region" aria-label="From WhatsApp" style={{ marginBottom: 18 }}>
+      <div style={{ fontSize: FONT_SIZE.base, fontWeight: 700, color: COLORS.gold, marginBottom: 8 }}>From WhatsApp ({drafts.length})</div>
+      {drafts.map((d) => (
+        <div key={d.id} data-testid="wa-draft" style={{ display: "flex", gap: 10, alignItems: "center", background: COLORS.panel, border: `1px solid ${COLORS.line}`, borderRadius: RADIUS.lg, padding: 10, marginBottom: 8 }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ fontSize: FONT_SIZE.base, fontWeight: 700, color: COLORS.ink }}>{d.customer || "No name"}</div>
+            <div style={{ fontSize: FONT_SIZE.body, color: COLORS.muted }}>{d.work || d.caption}</div>
+            <div style={{ fontSize: 11.5, color: COLORS.muted, marginTop: 2 }}>
+              {new Date(d.posted_at).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })}
+              {d.vin ? ` · ${d.vin.slice(-8)}${d.vin_sure ? "" : " (check)"}` : " · chassis not read"}
+              {d.maybeAdded ? " · may be added already" : ""}
+            </div>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, flexShrink: 0 }}>
+            <button onClick={() => onUse(d)} className="mrcap-press" style={{ ...primaryBtnStyle, minHeight: TAP, padding: "0 16px" }}>Add</button>
+            <button onClick={() => drop(d.id)} className="mrcap-press" style={{ background: "none", border: "none", color: COLORS.muted, fontSize: 12, cursor: "pointer", minHeight: 32 }}>Not needed</button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// One line on the board so a posted car isn't forgotten.
+function WaStrip({ onOpen }) {
+  const [drafts] = useWaDrafts(true);
+  if (!drafts.length) return null;
+  return (
+    <button onClick={onOpen} className="mrcap-press" style={{ display: "block", width: "calc(100% - 36px)", margin: "0 18px 12px", minHeight: TAP, textAlign: "left", background: "rgba(201,162,39,0.12)", border: `1.5px solid ${COLORS.gold}`, borderRadius: RADIUS.lg, color: COLORS.gold, fontSize: FONT_SIZE.base, fontWeight: 700, padding: "0 14px", cursor: "pointer" }}>
+      {drafts.length} car{drafts.length === 1 ? "" : "s"} from WhatsApp not added ›
+    </button>
+  );
+}
+
 function NewJobForm({ session, team, onCreated, onCancel }) {
   const [, setRefreshTick] = useState(0); // forces a re-render so a just-added pricing module shows immediately
   const [createdJob, setCreatedJob] = useState(null); // set once saved → shows the send-for-approval step
@@ -8480,6 +8553,7 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
   // can evict the page). On reopen the form offers "Continue where you left
   // off"; a successful save clears it. Cancel / back keep it on purpose.
   const DRAFT_KEY = "newjob";
+  const [waId, setWaId] = useState(null); // set when the form was filled from a WhatsApp post
   const [pendingDraft, setPendingDraft] = useState(null);
   const [draftChecked, setDraftChecked] = useState(false);
   const [formKey, setFormKey] = useState(0); // remounts the plate picker + signature pad after a restore
@@ -8496,7 +8570,7 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
     if (!any) return null;
     return {
       label: [plate.trim(), customerName.trim()].filter(Boolean).join(" · ") || "Unfinished job card",
-      text: { plate, isVinMode, make, model, modelYear, color, bodyType, customerName, customerPhone, description, damageNotes, priority, location, serviceTypes, treatments, assignedTo, damagePanels, damageMarks, termsAccepted, customerType, treatmentPrices, discountPercent, treatmentDiscounts, smartechDescription, smartechPieces, smartechPhotos },
+      text: { plate, isVinMode, make, model, modelYear, color, bodyType, customerName, customerPhone, description, damageNotes, priority, location, serviceTypes, treatments, assignedTo, damagePanels, damageMarks, termsAccepted, customerType, treatmentPrices, discountPercent, treatmentDiscounts, smartechDescription, smartechPieces, smartechPhotos, waId },
       media: { photos, vinPhotos, signature, damageDiagramImage },
     };
   };
@@ -8514,12 +8588,31 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
     setTermsAccepted(!!t.termsAccepted); setCustomerType(t.customerType || null);
     setTreatmentPrices(t.treatmentPrices || {}); setDiscountPercent(t.discountPercent || 0); setTreatmentDiscounts(t.treatmentDiscounts || {});
     setSmartechDescription(t.smartechDescription || ""); setSmartechPieces(t.smartechPieces || {}); setSmartechPhotos(t.smartechPhotos || []);
+    setWaId(t.waId || null);
     setPhotos(m.photos || []); setVinPhotos(m.vinPhotos || []); setSignature(m.signature || null); setDamageDiagramImage(m.damageDiagramImage || null);
     setPlateSeed({ value: t.plate || "", vin: !!t.isVinMode, vinPhotos: m.vinPhotos || [] });
     setFormKey((k) => k + 1);
     setPendingDraft(null);
   };
   const discardDraft = () => { clearIntakeDraft(DRAFT_KEY); setPendingDraft(null); };
+
+  const useWhatsApp = async (d) => {
+    const got = await sbFetch(`wa_drafts?id=eq.${encodeURIComponent(d.id)}&select=photo`);
+    const photo = got.ok && got.data && got.data[0] && got.data[0].photo;
+    // New Chinese stock arrives without plates and is filed by the last 8 of the
+    // chassis number. Anything else probably has a plate, so leave that to type.
+    const noPlate = /^(LS4|LFM)/.test(d.vin || "");
+    const pics = photo ? [photo] : [];
+    applyDraft({
+      text: {
+        plate: noPlate ? d.vin.slice(-8) : "", isVinMode: noPlate, make: d.make || "",
+        customerName: d.customer || "", customerPhone: d.phone || "", description: d.work || "",
+        serviceTypes: (d.services || []).filter((k) => SERVICES.some((s) => s.key === k)),
+        waId: d.id,
+      },
+      media: noPlate ? { vinPhotos: pics } : { photos: pics },
+    });
+  };
 
   const submit = async () => {
     if (!plate.trim() || !customerName.trim() || hasUnresolvedMismatch) return;
@@ -8574,6 +8667,7 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
     const result = await createJob(job, { reassignVehicle: ownerChoice === "different", customerType });
     if (!result.ok || !result.job.id) { setSaving(false); setSaveError(result.reason || true); return; }
     clearIntakeDraft(DRAFT_KEY); // saved — the draft has done its job
+    if (waId) setWaDraftStatus(waId, "done");
     setCreatedJob(result.job); // stops the draft autosave from re-writing it
     // Saved — no "Job card saved" screen any more: make the customer's job card link (what the
     // saved screen used to do on its own), then land on the car's job screen, where the one-tap
@@ -8602,6 +8696,7 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
           </div>
         </div>
       )}
+      {draftChecked && !pendingDraft && !buildDraft() && <WaDraftList onUse={useWhatsApp} />}
       <Field label="Plate number"><PlatePicker key={`pp${formKey}`} seed={plateSeed} value={plate} onChange={setPlate} onModeChange={setIsVinMode} onVinPhotosChange={setVinPhotos} /></Field>
 
       {plateMatch && (
