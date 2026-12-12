@@ -3405,6 +3405,9 @@ async function createJob(job, { reassignVehicle = false, customerType = null } =
   const withLinks = { ...job, customerId: customer ? customer.id : null, vehicleId: vehicle ? vehicle.id : null };
   const row = jobToRow(withLinks);
   delete row.id; // let Postgres assign the real uuid
+  // jobToRow leaves service_started out on purpose (a full-row save must never undo a
+  // Start tapped on the TV); a brand-new job checked in as already started carries it here.
+  if (job.serviceStarted && Object.keys(job.serviceStarted).length) row.service_started = job.serviceStarted;
   const { ok, data } = await sbFetch("jobs", {
     method: "POST",
     headers: { Prefer: "return=representation" },
@@ -7434,6 +7437,30 @@ function passQcPatch(cur, cats, session, team) {
   }
   return patch;
 }
+// Start = what the TV's Start button writes, for each category given that hasn't
+// started yet: the start time, a "Started" entry, and on the first Start of a car
+// still checked in / waiting, the move to In progress (forward only, never on hold).
+// null = nothing to start. Used by the office board's Start and by New Job when the
+// car is already being worked on, so a car the floor forgot to Start can be fixed
+// from the office.
+function startServicesPatch(cur, cats, session) {
+  const started = { ...(cur.service_started || {}) };
+  const hist = [...(cur.history || [])];
+  const at = Date.now();
+  let any = false;
+  for (const key of cats) {
+    if (started[key]) continue;
+    const label = (SERVICES.find((s) => s.key === key) || {}).label || key;
+    started[key] = new Date(at).toISOString();
+    hist.push({ ...histEntry(session, "service", label, "Started", key), at });
+    any = true;
+  }
+  if (!any) return null;
+  const base = { service_started: started, history: hist };
+  const idx = Number.isFinite(cur.stage_index) ? cur.stage_index : 0;
+  if (cur.on_hold || idx > 1) return base;
+  return { ...base, stage_index: 2, history: [...hist, ...stageMoveEntries(idx, 2, session.name, session.role, at)] };
+}
 // Fresh read -> build the patch from THAT -> PATCH (never queued: a replay of
 // stale data is worse than a clear "try again"). Returns {patch} | {noop} | {error}.
 // Writes to the same job from THIS device go one at a time: two quick taps
@@ -7485,7 +7512,7 @@ function indexRowToCur(j) {
   return {
     stage_index: Math.max(0, STAGES.findIndex((s) => s.key === j.stageKey)), on_hold: !!j.onHold, service_types: j.serviceTypes || [],
     service_done: j.serviceDone || {}, history: j.history || [], priority: j.priority, assigned_team: j.assignedTeam || {}, assigned_to: {},
-    customer_notify: j.customerNotify || {},
+    customer_notify: j.customerNotify || {}, service_started: j.serviceStarted || {},
   };
 }
 function indexFieldsFromPatch(patch) {
@@ -7493,6 +7520,7 @@ function indexFieldsFromPatch(patch) {
   if (patch.stage_index != null) { const st = STAGES[patch.stage_index] || STAGES[0]; f.stageKey = st.key; f.stageLabel = st.label; }
   if (patch.history) f.history = patch.history;
   if (patch.service_done) f.serviceDone = patch.service_done;
+  if (patch.service_started) f.serviceStarted = patch.service_started;
   if (patch.assigned_team) f.assignedTeam = patch.assigned_team;
   if (patch.customer_notify) f.customerNotify = patch.customer_notify;
   if (patch.priority !== undefined) f.priority = patch.priority;
@@ -7556,7 +7584,7 @@ function AssignSheet({ job, team, onToggle, onClose }) {
           <span style={{ fontSize: 14, fontWeight: 600, color: COLORS.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{job.makeModel || "Vehicle"}</span>
         </div>
         <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 22, color: COLORS.ink, textTransform: "uppercase", letterSpacing: 0.4, margin: "6px 0 4px" }}>Who's taking it?</div>
-        <div style={{ fontSize: FONT_SIZE.body, color: COLORS.muted, marginBottom: 14, lineHeight: 1.4 }}>Pick up to {BOARD_MAX_ASSIGNEES} per job. It moves to In progress when they tap Start on the TV.</div>
+        <div style={{ fontSize: FONT_SIZE.body, color: COLORS.muted, marginBottom: 14, lineHeight: 1.4 }}>Pick up to {BOARD_MAX_ASSIGNEES} per job. It moves to In progress when someone taps Start, on the TV or here on the board.</div>
         {types.length === 0 && <div style={{ fontSize: FONT_SIZE.body, color: COLORS.dangerText, marginBottom: 12 }}>No service on this job yet. Add one with Edit Job first.</div>}
         {types.map((key) => {
           const svc = SERVICES.find((s) => s.key === key);
@@ -7579,6 +7607,39 @@ function AssignSheet({ job, team, onToggle, onClose }) {
           );
         })}
         <button onClick={onClose} className="mrcap-press" style={{ ...primaryBtnStyle, width: "100%", minHeight: 52, marginTop: 4 }}>Done</button>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
+// Bottom sheet: which work on this car has actually started (a car with more than
+// one service not started yet). Nothing is picked for you: starting Dent Repair
+// when only Detailing is going would be as wrong as the stale "Waiting".
+function StartSheet({ job, onStart, onClose }) {
+  const todo = (job.serviceTypes || []).filter((k) => !(job.serviceStarted || {})[k]);
+  const [picked, setPicked] = useState([]);
+  const toggle = (k) => setPicked((p) => (p.includes(k) ? p.filter((x) => x !== k) : [...p, k]));
+  return createPortal(
+    <div className="mrcap-fade" onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.66)", zIndex: 1000, display: "flex", alignItems: "flex-end", justifyContent: "center" }}>
+      <div role="dialog" aria-label="Start work" data-testid="start-sheet" onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 480, background: COLORS.panel, borderTop: `1px solid ${COLORS.line}`, borderRadius: "18px 18px 0 0", padding: "18px 18px max(18px, env(safe-area-inset-bottom))", boxSizing: "border-box" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 4 }}>
+          <PlateChip plate={job.plate} size="sm" />
+          <span style={{ fontSize: 14, fontWeight: 600, color: COLORS.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{job.makeModel || "Vehicle"}</span>
+        </div>
+        <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 22, color: COLORS.ink, textTransform: "uppercase", letterSpacing: 0.4, margin: "6px 0 4px" }}>What has started?</div>
+        <div style={{ fontSize: FONT_SIZE.body, color: COLORS.muted, marginBottom: 14, lineHeight: 1.4 }}>Same as tapping Start on the TV. The car moves to In progress.</div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 16 }}>
+          {todo.map((k) => {
+            const svc = SERVICES.find((s) => s.key === k);
+            const on = picked.includes(k);
+            return <button key={k} onClick={() => toggle(k)} aria-pressed={on} data-cat={k} className="mrcap-press" style={{ ...selectChipStyle(on), minHeight: TAP, padding: "0 16px" }}>{on && <Check size={14} strokeWidth={3} />}{svc ? svc.label : k}</button>;
+          })}
+        </div>
+        <div style={{ display: "flex", gap: 10 }}>
+          <button onClick={onClose} className="mrcap-press" style={{ ...secondaryBtnStyle, flex: 1, minHeight: 52 }}>Not yet</button>
+          <button onClick={() => onStart(picked)} disabled={!picked.length} data-testid="start-confirm" className="mrcap-press" style={{ ...primaryBtnStyle, flex: 2, minHeight: 52, opacity: picked.length ? 1 : 0.45 }}>Start</button>
+        </div>
       </div>
     </div>,
     document.body
@@ -7614,7 +7675,7 @@ function LaneChip({ tone, children, testid, title }) {
 }
 
 // One car on the board. `lane` = waiting | progress | ready.
-function OfficeCard({ j, lane, now, team, busy, onOpen, onAssign, onPassQc, onTell, onCollect, compact }) {
+function OfficeCard({ j, lane, now, team, busy, onOpen, onAssign, onStart, onPassQc, onTell, onCollect, compact }) {
   const work = serviceLabelsFor(j.serviceTypes).join(" · ") || "Service not set yet";
   const note = floorNoteLine(currentFloorNote(j.history));
   let tone; let chip; let action; let sub;
@@ -7626,8 +7687,15 @@ function OfficeCard({ j, lane, now, team, busy, onOpen, onAssign, onPassQc, onTe
     tone = w.tone;
     chip = <LaneChip tone={w.tone} testid="wait-chip">{w.label}</LaneChip>;
     const names = namesOnJob(j, team);
-    sub = names.length ? `${names.join(", ")} assigned · waiting for Start on the TV` : null;
-    action = <button onClick={() => onAssign(j)} data-testid="board-assign" className="mrcap-press" style={laneBtnStyle(undefined, compact)}>Assign</button>;
+    sub = names.length ? `${names.join(", ")} assigned · not started yet` : null;
+    // Start here too: when the floor is already on it and nobody tapped Start on the TV,
+    // the office can put it right without walking over to the TV.
+    action = (
+      <span style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
+        <button onClick={() => onAssign(j)} data-testid="board-assign" className="mrcap-press" style={laneBtnStyle("amber", compact)}>Assign</button>
+        <button onClick={() => onStart(j)} disabled={busy} data-testid="board-start" className="mrcap-press" style={laneBtnStyle(undefined, compact)}>Start</button>
+      </span>
+    );
   } else if (lane === "progress") {
     const total = (j.serviceTypes || []).length;
     const done = (j.serviceTypes || []).filter((k) => (j.serviceDone || {})[k]).length;
@@ -7793,6 +7861,32 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
     showToast({ msg: `${j.plate} passed QC${r.patch.stage_index === 4 ? " — now Ready" : ""}` });
   };
 
+  // ---- Start (same write as the TV's Start: start time + "Started" + move to In progress) ----
+  const [startId, setStartId] = useState(null);
+  const notStarted = (j) => (j.serviceTypes || []).filter((k) => !(j.serviceStarted || {})[k]);
+  const startWork = async (j, cats) => {
+    setStartId(null);
+    if (busyId || !cats.length) return;
+    setBusyId(j.id);
+    const optimistic = startServicesPatch(indexRowToCur(j), cats, session);
+    if (optimistic) onPatch(j.id, indexFieldsFromPatch(optimistic));
+    const labels = cats.map((k) => (SERVICES.find((s) => s.key === k) || {}).label || k).join(" + ");
+    const r = await boardWriteJob(j.id, "service_started,history,stage_index,on_hold", (c) => startServicesPatch(c, cats, session), {
+      summary: `Office board: started ${labels} on ${j.plate}`, failText: `Couldn't save starting ${labels} on ${j.plate}`,
+    });
+    setBusyId(null);
+    if (r.error) { failBack(j, r.error); return; }
+    if (r.noop) { showToast({ msg: `${j.plate} was already started — refreshing` }); onRefresh && onRefresh(); return; }
+    onPatch(j.id, indexFieldsFromPatch(r.patch));
+    showToast({ msg: `${j.plate} started${r.patch.stage_index === 2 ? " — now In progress" : ""}` });
+  };
+  const onStart = (j) => {
+    const todo = notStarted(j);
+    if (!todo.length) { showToast({ msg: (j.serviceTypes || []).length ? `${j.plate} is already started.` : `No service on ${j.plate} yet — add one with Edit Job first.`, error: !(j.serviceTypes || []).length }); return; }
+    if (todo.length === 1) startWork(j, todo);
+    else setStartId(j.id);
+  };
+
   // ---- Tell customer (opens the WhatsApp message; records it) ----
   const tellCustomer = async (j) => {
     const prevNotify = j.customerNotify || {};
@@ -7821,7 +7915,8 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
   };
 
   const assignJob = assignId ? rowById(assignId) : null;
-  const cardProps = { now, team, onOpen, onAssign: (j) => setAssignId(j.id), onPassQc: { session, canPass: canPassQc, run: passQc }, onTell: tellCustomer, onCollect: (j) => setCollectJob(j) };
+  const startJob = startId ? rowById(startId) : null;
+  const cardProps = { now, team, onOpen, onAssign: (j) => setAssignId(j.id), onStart, onPassQc: { session, canPass: canPassQc, run: passQc }, onTell: tellCustomer, onCollect: (j) => setCollectJob(j) };
   const renderCard = (lane, j, compact) => (
     <SwipeableJobCard key={j.id} job={j} session={session} team={team} onDeleted={onJobDeleted}>
       <OfficeCard j={j} lane={lane} compact={compact} busy={busyId === j.id} {...cardProps} />
@@ -7991,6 +8086,7 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
       )}
 
       {assignJob && <AssignSheet job={assignJob} team={team} onToggle={toggleAssign} onClose={() => setAssignId(null)} />}
+      {startJob && <StartSheet job={startJob} onStart={(cats) => startWork(startJob, cats)} onClose={() => setStartId(null)} />}
       {collectJob && <ConfirmSheet title="Collected?" body={`Mark ${collectJob.plate} (${collectJob.makeModel || "vehicle"}) as collected. It leaves the board and goes to Archive.`} confirmLabel="Yes, collected" onConfirm={() => collect(collectJob)} onCancel={() => setCollectJob(null)} />}
     </div>
   );
@@ -8356,6 +8452,7 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
   const [serviceTypes, setServiceTypes] = useState([]);
   const [treatments, setTreatments] = useState({}); // serviceKey -> [treatment names]
   const [assignedTo, setAssignedTo] = useState({}); // serviceKey -> team member id
+  const [startedCats, setStartedCats] = useState([]); // services already being worked on at check-in
   const [photos, setPhotos] = useState([]);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState(false);
@@ -8570,7 +8667,7 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
     if (!any) return null;
     return {
       label: [plate.trim(), customerName.trim()].filter(Boolean).join(" · ") || "Unfinished job card",
-      text: { plate, isVinMode, make, model, modelYear, color, bodyType, customerName, customerPhone, description, damageNotes, priority, location, serviceTypes, treatments, assignedTo, damagePanels, damageMarks, termsAccepted, customerType, treatmentPrices, discountPercent, treatmentDiscounts, smartechDescription, smartechPieces, smartechPhotos, waId },
+      text: { plate, isVinMode, make, model, modelYear, color, bodyType, customerName, customerPhone, description, damageNotes, priority, location, serviceTypes, treatments, assignedTo, damagePanels, damageMarks, termsAccepted, customerType, treatmentPrices, discountPercent, treatmentDiscounts, smartechDescription, smartechPieces, smartechPhotos, waId, startedCats },
       media: { photos, vinPhotos, signature, damageDiagramImage },
     };
   };
@@ -8589,6 +8686,7 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
     setTreatmentPrices(t.treatmentPrices || {}); setDiscountPercent(t.discountPercent || 0); setTreatmentDiscounts(t.treatmentDiscounts || {});
     setSmartechDescription(t.smartechDescription || ""); setSmartechPieces(t.smartechPieces || {}); setSmartechPhotos(t.smartechPhotos || []);
     setWaId(t.waId || null);
+    setStartedCats(Array.isArray(t.startedCats) ? t.startedCats : []);
     setPhotos(m.photos || []); setVinPhotos(m.vinPhotos || []); setSignature(m.signature || null); setDamageDiagramImage(m.damageDiagramImage || null);
     setPlateSeed({ value: t.plate || "", vin: !!t.isVinMode, vinPhotos: m.vinPhotos || [] });
     setFormKey((k) => k + 1);
@@ -8664,6 +8762,12 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
       ...newJobAtWaiting([{ stage: "intake", label: STAGES[0].label, by: session.name, role: session.role, note: "Job card opened — customer signed", at: now }], session.name, session.role, now),
       createdAt: now, updatedAt: now, createdBy: session.name,
     };
+    // Work already going on this car: save it as started, same entries as the TV's Start.
+    const startNow = startedCats.filter((k) => serviceTypes.includes(k));
+    if (startNow.length) {
+      const s = startServicesPatch({ history: job.history, stage_index: job.stageIndex, service_started: {}, on_hold: false }, startNow, session);
+      if (s) { job.serviceStarted = s.service_started; job.history = s.history; if (s.stage_index != null) job.stageIndex = s.stage_index; }
+    }
     const result = await createJob(job, { reassignVehicle: ownerChoice === "different", customerType });
     if (!result.ok || !result.job.id) { setSaving(false); setSaveError(result.reason || true); return; }
     clearIntakeDraft(DRAFT_KEY); // saved — the draft has done its job
@@ -8883,6 +8987,29 @@ function NewJobForm({ session, team, onCreated, onCancel }) {
           <AddTreatmentPrompt categories={visibleServices(serviceTypes)} onAdded={() => setRefreshTick((t) => t + 1)} />
         </div>
       </Field>
+
+      {/* Cars posted on WhatsApp are often on the floor before the job card exists, and
+          nobody goes back to tap Start on the TV, so they sat in "Waiting for technician"
+          while being worked on. Tick what has already started and the job saves straight
+          into In progress (the same write as the TV's Start). */}
+      {serviceTypes.length > 0 && (
+        <Field label="Already being worked on?">
+          <div data-testid="already-started" style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            <button onClick={() => setStartedCats([])} aria-pressed={!startedCats.some((k) => serviceTypes.includes(k))} className="mrcap-press" style={{ ...selectChipStyle(!startedCats.some((k) => serviceTypes.includes(k))), fontSize: FONT_SIZE.body }}>Not yet</button>
+            {visibleServices(serviceTypes).filter((s) => serviceTypes.includes(s.key)).map((s) => {
+              const on = startedCats.includes(s.key);
+              return (
+                <button key={s.key} data-cat={s.key} onClick={() => setStartedCats((c) => (on ? c.filter((k) => k !== s.key) : [...c, s.key]))} aria-pressed={on} className="mrcap-press" style={{ ...selectChipStyle(on), fontSize: FONT_SIZE.body }}>
+                  {on && <Check size={14} strokeWidth={3} />}{s.label} started
+                </button>
+              );
+            })}
+          </div>
+          <div style={{ fontSize: 12, color: COLORS.muted, marginTop: 6, lineHeight: 1.4 }}>
+            {startedCats.some((k) => serviceTypes.includes(k)) ? "Saves straight into In progress — no Start needed on the TV." : "Saves into Waiting for technician until someone taps Start."}
+          </div>
+        </Field>
+      )}
 
       {Object.keys(treatmentPrices).length > 0 && (
         <div style={{ background: COLORS.panel, border: `1px solid ${COLORS.line}`, borderRadius: 10, padding: 14, marginBottom: 14 }}>
