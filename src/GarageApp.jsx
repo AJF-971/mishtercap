@@ -879,6 +879,8 @@ function setOfflineQueue(q) {
   setItemWithRoom(OFFLINE_QUEUE_KEY, JSON.stringify(q));
   try { window.dispatchEvent(new CustomEvent("mrcap-queue-changed", { detail: { length: q.length } })); } catch { /* ignore */ }
 }
+// One car, however its plate was typed: "DXB H 13005" and "DXBH13005" give the same key.
+const dupPlateKey = (p) => String(p || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 function queueOfflineWrite(envelope) {
   const q = getOfflineQueue();
   q.push({ id: uid("queued"), envelope, queuedAt: Date.now() });
@@ -949,6 +951,20 @@ async function flushOfflineQueue() {
     let q = getOfflineQueue();
     while (q.length) {
       const item = q[0];
+      // New jobs are no longer queued (see createJob), but a device can
+      // still hold one queued by an older version. If that car is already
+      // on the board, replaying it would make a second job card: drop it.
+      const env = item.envelope || {};
+      if (String(env.method).toUpperCase() === "POST" && String(env.path || "").split("?")[0] === "jobs") {
+        const rows = Array.isArray(env.body) ? env.body : [env.body];
+        const plate = rows[0] && rows[0].plate;
+        const existing = plate ? await findActiveJobByPlate(plate) : null;
+        if (existing) {
+          q = getOfflineQueue().filter((x) => x.id !== item.id);
+          setOfflineQueue(q);
+          continue;
+        }
+      }
       let res;
       try {
         // Replayed with whoever's pass this device holds NOW — the queue
@@ -3375,13 +3391,32 @@ async function convertQuoteToJob(quote, session) {
 // against live Supabase state (not just the local index) so it still
 // catches a duplicate even when two people are intaking near-
 // simultaneously on different devices.
+//
+// The same car typed with different spacing or dashes ("DXB H 13005" /
+// "DXBH13005") is one car: the search allows anything between the letters
+// and digits, then keeps only rows whose plate is the same once spaces and
+// dashes are taken out.
 async function findActiveJobByPlate(plate) {
   const normalized = (plate || "").trim();
   if (!normalized) return null;
   const collectedIndex = STAGES.findIndex((s) => s.key === "collected");
-  const { ok, data } = await sbFetch(`jobs?plate=ilike.${encodeURIComponent(normalized)}&stage_index=lt.${collectedIndex}&select=id,plate,make_model,customer_name,stage_index&order=created_at.desc&limit=1`);
+  const key = dupPlateKey(normalized);
+  const loose = key.length >= 4;
+  const pattern = loose ? key.split("").join("%") : normalized;
+  const { ok, data } = await sbFetch(`jobs?plate=ilike.${encodeURIComponent(pattern)}&stage_index=lt.${collectedIndex}&select=id,plate,make_model,customer_name,stage_index&order=created_at.desc&limit=20`);
   if (!ok || !data || !data.length) return null;
-  return data[0];
+  return (loose ? data.find((r) => dupPlateKey(r.plate) === key) : data[0]) || null;
+}
+
+// The connection can drop after the server has saved a new job but before
+// its answer gets back. Look for this exact check-in (same plate, same
+// first history entry) before telling anyone the save failed.
+async function findSavedCheckIn(row) {
+  const first = (row.history || [])[0];
+  if (!row.plate || !first || !first.at) return null;
+  const res = await sbFetch(`jobs?plate=eq.${encodeURIComponent(row.plate)}&select=*&order=created_at.desc&limit=5`);
+  if (!res.ok || res.stale || !res.data) return null;
+  return res.data.find((r) => (r.history || [])[0]?.at === first.at && (r.history || [])[0]?.by === first.by) || null;
 }
 
 async function createJob(job, { reassignVehicle = false, customerType = null } = {}) {
@@ -3409,14 +3444,22 @@ async function createJob(job, { reassignVehicle = false, customerType = null } =
   // jobToRow leaves service_started out on purpose (a full-row save must never undo a
   // Start tapped on the TV); a brand-new job checked in as already started carries it here.
   if (job.serviceStarted && Object.keys(job.serviceStarted).length) row.service_started = job.serviceStarted;
+  // noQueue: a new job is never put in the offline queue. A queued insert
+  // was replayed later without the duplicate check above, and when the
+  // first try had in fact reached the server it made a second job card
+  // for the same car (TB495028, Dec 2026). The person was already told
+  // the save failed, so the replay was never needed.
   const { ok, data } = await sbFetch("jobs", {
     method: "POST",
     headers: { Prefer: "return=representation" },
     body: JSON.stringify([row]),
+    noQueue: true,
   });
   if (ok && data && data.length) {
     return { ok: true, job: rowToJob(data[0]) };
   }
+  const landed = await findSavedCheckIn(row);
+  if (landed) return { ok: true, job: rowToJob(landed) };
   return { ok: false, job: withLinks };
 }
 function sameValue(a, b) {
@@ -7619,7 +7662,6 @@ function AssignSheet({ job, team, onToggle, onClose }) {
 // checked in each copy and when, so whoever made it sees it and fixes it. Two copies
 // stamped with the SAME check-in moment come from one save the app sent twice after
 // a dropped connection; different moments mean the car was checked in twice.
-const dupPlateKey = (p) => String(p || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 function checkInOf(j) {
   const hist = j.history || [];
   const h = hist.find((e) => e && e.stage === "intake") || hist[0] || {};
