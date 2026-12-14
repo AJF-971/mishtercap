@@ -15,6 +15,7 @@ import { PushNotifications } from "@capacitor/push-notifications";
 import { Bell, Copy, Eye } from "lucide-react";
 import { Receipt, Banknote } from "lucide-react";
 import { Cloud, CloudOff, Hourglass, StickyNote, Play, Ban } from "lucide-react";
+import { AlertTriangle, ChevronRight } from "lucide-react";
 import {
   VAT_RATE_DEFAULT, r2, computeTotals, fmtMoney, fmtPct, amountInWords, proformaNumber, receiptNumber, proformaCounterKey,
   PAYMENT_METHODS, CHEQUE_STATUSES, paymentSummary, linesFromInvoiceRows, blankLine, issueProblems, reconcileCsv, formatLongDate,
@@ -7613,6 +7614,98 @@ function AssignSheet({ job, team, onToggle, onClose }) {
   );
 }
 
+// ---- Duplicate job cards -------------------------------------------------------
+// One car on the board with more than one open job card. Shown to everyone with who
+// checked in each copy and when, so whoever made it sees it and fixes it. Two copies
+// stamped with the SAME check-in moment come from one save the app sent twice after
+// a dropped connection; different moments mean the car was checked in twice.
+const dupPlateKey = (p) => String(p || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+function checkInOf(j) {
+  const hist = j.history || [];
+  const h = hist.find((e) => e && e.stage === "intake") || hist[0] || {};
+  return { by: h.by || "", at: h.at || j.createdAt || null };
+}
+function duplicateGroups(index) {
+  const byPlate = new Map();
+  for (const j of index || []) {
+    if (j.stageKey === "collected") continue;
+    const k = dupPlateKey(j.plate);
+    if (k.length < 4) continue; // blank / "N/A" plates aren't a car
+    if (!byPlate.has(k)) byPlate.set(k, []);
+    byPlate.get(k).push(j);
+  }
+  return [...byPlate.values()].filter((g) => g.length > 1).map((g) => {
+    // Keep the copy with the most recorded on it (ties: the first checked in); the rest are extra.
+    const ranked = [...g].sort((a, b) => (b.history || []).length - (a.history || []).length || (a.createdAt || 0) - (b.createdAt || 0));
+    const all = [...g].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    const moments = new Set(all.map((j) => checkInOf(j).at));
+    return { key: dupPlateKey(g[0].plate), plate: all[0].plate, keepId: ranked[0].id, all, oneSave: moments.size === 1 };
+  });
+}
+const dupWhen = (ms) => (ms ? new Date(ms).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "?");
+
+// One line on the board so a duplicate can't go unnoticed.
+function DuplicateStrip({ groups, session, onOpen }) {
+  if (!groups.length) return null;
+  const mine = groups.some((g) => g.all.some((j) => checkInOf(j).by === session.name));
+  const text = groups.length === 1 ? `${groups[0].plate} has ${groups[0].all.length} job cards` : `${groups.length} cars have more than one job card`;
+  return (
+    <button onClick={onOpen} data-testid="dup-strip" className="mrcap-press" style={{ display: "flex", alignItems: "center", gap: 10, width: "100%", minHeight: TAP, marginBottom: 14, textAlign: "left", background: "rgba(229,138,118,.14)", border: "1.5px solid #E58A76", borderRadius: RADIUS.lg, color: "#E58A76", fontSize: FONT_SIZE.base, fontWeight: 700, padding: "10px 14px", cursor: "pointer", boxSizing: "border-box" }}>
+      <AlertTriangle size={18} style={{ flexShrink: 0 }} />
+      <span style={{ flex: 1 }}>{text}{mine ? " · yours" : ""}<span style={{ display: "block", fontSize: 12, fontWeight: 500, color: COLORS.ink, marginTop: 2 }}>Same car checked in more than once. Tap to see who and fix it.</span></span>
+      <ChevronRight size={18} style={{ flexShrink: 0 }} />
+    </button>
+  );
+}
+
+function DuplicateSheet({ groups, session, canDelete, onOpenJob, onDelete, onClose }) {
+  const [confirmId, setConfirmId] = useState(null);
+  const [busyId, setBusyId] = useState(null);
+  const del = async (j) => { setBusyId(j.id); await onDelete(j); setBusyId(null); setConfirmId(null); };
+  return createPortal(
+    <div className="mrcap-fade" onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.66)", zIndex: 1000, display: "flex", alignItems: "flex-end", justifyContent: "center" }}>
+      <div role="dialog" aria-label="Duplicate job cards" data-testid="dup-sheet" onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 520, maxHeight: "88vh", overflowY: "auto", background: COLORS.panel, borderTop: `1px solid ${COLORS.line}`, borderRadius: "18px 18px 0 0", padding: "18px 18px max(18px, env(safe-area-inset-bottom))", boxSizing: "border-box" }}>
+        <div style={{ fontFamily: DISPLAY_FONT, fontWeight: 700, fontSize: 22, color: COLORS.ink, textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 4 }}>Same car, more than one job card</div>
+        <div style={{ fontSize: FONT_SIZE.body, color: COLORS.muted, marginBottom: 16, lineHeight: 1.4 }}>Keep one card per car. Work recorded on an extra copy is lost from the real one, and the car is counted twice.</div>
+        {groups.map((g) => (
+          <div key={g.key} data-testid="dup-group" style={{ border: "1px solid rgba(229,138,118,.45)", borderRadius: 14, padding: 12, marginBottom: 14 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+              <PlateChip plate={g.plate} size="sm" />
+              <span style={{ fontSize: 13.5, fontWeight: 700, color: "#E58A76" }}>{g.all.length} job cards</span>
+            </div>
+            <div data-testid="dup-cause" style={{ fontSize: 13, color: COLORS.ink, lineHeight: 1.45, marginBottom: 10 }}>
+              {g.oneSave
+                ? `One check-in by ${checkInOf(g.all[0]).by || "someone"} (${dupWhen(checkInOf(g.all[0]).at)}) was saved twice — the connection dropped while saving. Delete the extra copy.`
+                : `Checked in ${g.all.length} times: ${g.all.map((j) => `${checkInOf(j).by || "?"}${checkInOf(j).by === session.name ? " (you)" : ""} at ${dupWhen(checkInOf(j).at)}`).join(", then ")}. Before checking in a car, search the board for its plate.`}
+            </div>
+            {g.all.map((j) => {
+              const keep = j.id === g.keepId;
+              const who = checkInOf(j);
+              return (
+                <div key={j.id} data-testid="dup-card" data-job={j.id} style={{ background: COLORS.panel2, borderRadius: 12, padding: "10px 12px", marginBottom: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <LaneChip tone={keep ? "ok" : "red"} testid={keep ? "dup-keep" : "dup-extra"}>{keep ? "KEEP" : "EXTRA COPY"}</LaneChip>
+                    <span style={{ fontSize: 13, color: COLORS.ink, flex: 1, minWidth: 0 }}>{j.stageLabel}{(j.history || []).length ? ` · ${(j.history || []).length} entries` : ""}</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: COLORS.muted, marginTop: 4 }}>Checked in by <b style={{ color: COLORS.ink }}>{who.by || "?"}{who.by === session.name ? " (you)" : ""}</b> · {dupWhen(who.at)}{dupWhen(j.createdAt) !== dupWhen(who.at) ? ` · reached the system ${dupWhen(j.createdAt)}` : ""}</div>
+                  <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                    <button onClick={() => onOpenJob(j.id)} className="mrcap-press" style={{ ...secondaryBtnStyle, minHeight: 40, padding: "0 14px", fontSize: 13.5 }}>Open</button>
+                    {!keep && canDelete && confirmId !== j.id && <button onClick={() => setConfirmId(j.id)} data-testid="dup-delete" className="mrcap-press" style={{ minHeight: 40, padding: "0 14px", borderRadius: 12, border: "1px solid rgba(229,138,118,.6)", background: "rgba(229,138,118,.14)", color: "#E58A76", fontWeight: 700, fontSize: 13.5, cursor: "pointer" }}>Delete this copy</button>}
+                    {!keep && canDelete && confirmId === j.id && <button onClick={() => del(j)} disabled={busyId === j.id} data-testid="dup-delete-confirm" className="mrcap-press" style={{ minHeight: 40, padding: "0 14px", borderRadius: 12, border: "none", background: COLORS.red, color: "#fff", fontWeight: 700, fontSize: 13.5, cursor: "pointer" }}>{busyId === j.id ? "Deleting…" : "Yes, delete it"}</button>}
+                  </div>
+                </div>
+              );
+            })}
+            {!canDelete && <div style={{ fontSize: 12, color: COLORS.muted }}>You can't delete job cards. Ask a manager to delete the extra copy.</div>}
+          </div>
+        ))}
+        <button onClick={onClose} className="mrcap-press" style={{ ...primaryBtnStyle, width: "100%", minHeight: 52 }}>Close</button>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
 // Bottom sheet: which work on this car has actually started (a car with more than
 // one service not started yet). Nothing is picked for you: starting Dent Repair
 // when only Detailing is going would be as wrong as the stale "Waiting".
@@ -7675,7 +7768,7 @@ function LaneChip({ tone, children, testid, title }) {
 }
 
 // One car on the board. `lane` = waiting | progress | ready.
-function OfficeCard({ j, lane, now, team, busy, onOpen, onAssign, onStart, onPassQc, onTell, onCollect, compact }) {
+function OfficeCard({ j, lane, now, team, busy, onOpen, onAssign, onStart, onPassQc, onTell, onCollect, compact, dupCount = 0 }) {
   const work = serviceLabelsFor(j.serviceTypes).join(" · ") || "Service not set yet";
   const note = floorNoteLine(currentFloorNote(j.history));
   let tone; let chip; let action; let sub;
@@ -7733,6 +7826,7 @@ function OfficeCard({ j, lane, now, team, busy, onOpen, onAssign, onStart, onPas
           {isAwayFromShop(j.location) && <span style={{ fontSize: FONT_SIZE.meta, color: COLORS.gold, ...oneLine }}>{dispatchLocationShort(j.location)}</span>}
         </span>
         <span style={{ fontSize: compact ? 13 : 14, ...oneLine, width: "100%" }}>{j.makeModel || "Vehicle"} <span style={{ color: COLORS.muted }}>· {work}</span></span>
+        {dupCount > 1 && <span data-testid="dup-chip" style={{ display: "flex", alignItems: "center", gap: 5, fontSize: FONT_SIZE.meta, fontWeight: 700, color: "#E58A76", ...oneLine, width: "100%" }}><AlertTriangle size={13} style={{ flexShrink: 0 }} />{dupCount} job cards for this car</span>}
         {sub && <span style={{ fontSize: FONT_SIZE.meta, color: COLORS.muted, ...oneLine, width: "100%" }}>{sub}</span>}
         {note && <span data-testid="lane-note" style={{ fontSize: FONT_SIZE.meta, color: COLORS.gold, ...oneLine, width: "100%" }}>{note}</span>}
       </button>
@@ -7915,11 +8009,28 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
   };
 
   const assignJob = assignId ? rowById(assignId) : null;
+  // ---- Duplicate job cards (same car, more than one open card) ----
+  const [dupOpen, setDupOpen] = useState(false);
+  const dupGroups = useMemo(() => duplicateGroups(index), [index]);
+  const dupCountOf = useMemo(() => {
+    const m = new Map();
+    for (const g of dupGroups) for (const j of g.all) m.set(j.id, g.all.length);
+    return m;
+  }, [dupGroups]);
+  const canDeleteJobs = hasPermission(session, team, "delete");
+  const deleteDuplicate = async (j) => {
+    const ok = await deleteJob(j, session);
+    if (!ok) { showToast({ msg: `Couldn't delete the extra ${j.plate} — check the connection and try again.`, error: true }); return; }
+    onJobDeleted && onJobDeleted(j.id);
+    showToast({ msg: `Extra ${j.plate} job card deleted` });
+  };
+  useEffect(() => { if (dupOpen && !dupGroups.length) setDupOpen(false); }, [dupOpen, dupGroups.length]);
+
   const startJob = startId ? rowById(startId) : null;
   const cardProps = { now, team, onOpen, onAssign: (j) => setAssignId(j.id), onStart, onPassQc: { session, canPass: canPassQc, run: passQc }, onTell: tellCustomer, onCollect: (j) => setCollectJob(j) };
   const renderCard = (lane, j, compact) => (
     <SwipeableJobCard key={j.id} job={j} session={session} team={team} onDeleted={onJobDeleted}>
-      <OfficeCard j={j} lane={lane} compact={compact} busy={busyId === j.id} {...cardProps} />
+      <OfficeCard j={j} lane={lane} compact={compact} busy={busyId === j.id} dupCount={dupCountOf.get(j.id) || 0} {...cardProps} />
     </SwipeableJobCard>
   );
   const dateLine = new Date(now).toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" }).replace(",", "").toUpperCase();
@@ -8030,6 +8141,8 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
         document.body
       )}
 
+      <DuplicateStrip groups={dupGroups} session={session} onOpen={() => setDupOpen(true)} />
+
       {pool.length === 0 && (
         <EmptyState icon={Car} title="No job cards here yet." sub={searching || filtersActive ? "Try clearing the search or filters." : "New cars you check in will show up here."} />
       )}
@@ -8086,6 +8199,7 @@ function Dashboard({ index, session, team, onOpen, onJobDeleted, canArchive, onR
       )}
 
       {assignJob && <AssignSheet job={assignJob} team={team} onToggle={toggleAssign} onClose={() => setAssignId(null)} />}
+      {dupOpen && dupGroups.length > 0 && <DuplicateSheet groups={dupGroups} session={session} canDelete={canDeleteJobs} onOpenJob={(id) => { setDupOpen(false); onOpen(id); }} onDelete={deleteDuplicate} onClose={() => setDupOpen(false)} />}
       {startJob && <StartSheet job={startJob} onStart={(cats) => startWork(startJob, cats)} onClose={() => setStartId(null)} />}
       {collectJob && <ConfirmSheet title="Collected?" body={`Mark ${collectJob.plate} (${collectJob.makeModel || "vehicle"}) as collected. It leaves the board and goes to Archive.`} confirmLabel="Yes, collected" onConfirm={() => collect(collectJob)} onCancel={() => setCollectJob(null)} />}
     </div>
